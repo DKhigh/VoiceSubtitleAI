@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from ..core.logger import app_logger
 
@@ -103,14 +103,47 @@ def probe_media_duration(input_path: Path) -> float:
     return 0.0
 
 
-def run_ffmpeg_with_cancel(cmd: list[str], cancel_event: Optional[threading.Event] = None) -> tuple[int, str]:
+def run_ffmpeg_with_cancel(
+    cmd: list[str],
+    cancel_event: Optional[threading.Event] = None,
+    duration_sec: float = 0.0,
+    progress_callback: Optional[Callable[[float], None]] = None,
+) -> tuple[int, str]:
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    use_progress = progress_callback is not None and duration_sec > 0.0
+    run_cmd = list(cmd)
+    if use_progress and "-progress" not in run_cmd:
+        # Insert -progress pipe:1 -nostats right after ffmpeg binary
+        run_cmd[1:1] = ["-progress", "pipe:1", "-nostats"]
+
     proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
+        run_cmd,
+        stdout=subprocess.PIPE if use_progress else subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         creationflags=creation_flags,
     )
+
+    reader_thread: Optional[threading.Thread] = None
+    if use_progress and proc.stdout is not None:
+        total_us = max(1.0, float(duration_sec) * 1_000_000.0)
+
+        def _read_progress():
+            try:
+                for raw_line in proc.stdout:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if line.startswith("out_time_us="):
+                        val = line.split("=", 1)[1].strip()
+                        if val.isdigit():
+                            pct = min(99.0, max(0.0, (float(val) / total_us) * 100.0))
+                            progress_callback(pct)
+                    elif line == "progress=end":
+                        progress_callback(100.0)
+            except Exception:
+                pass
+
+        reader_thread = threading.Thread(target=_read_progress, daemon=True)
+        reader_thread.start()
+
     while proc.poll() is None:
         if cancel_event is not None and cancel_event.is_set():
             try:
@@ -126,6 +159,9 @@ def run_ffmpeg_with_cancel(cmd: list[str], cancel_event: Optional[threading.Even
             proc.wait(timeout=0.25)
         except subprocess.TimeoutExpired:
             continue
+
+    if reader_thread is not None:
+        reader_thread.join(timeout=1.0)
     err_bytes = proc.stderr.read() if proc.stderr else b""
     err_text = err_bytes.decode("utf-8", errors="replace").strip() if err_bytes else ""
     return proc.returncode, err_text
@@ -136,6 +172,8 @@ def extract_wav_16k(
     wav_path: Path,
     audio_stream_index: Optional[int] = None,
     cancel_event: Optional[threading.Event] = None,
+    duration_sec: float = 0.0,
+    progress_callback: Optional[Callable[[float], None]] = None,
 ):
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -148,7 +186,12 @@ def extract_wav_16k(
         cmd.extend(["-map", f"0:a:{audio_stream_index}"])
     cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(wav_path)])
 
-    ret_code, err_msg = run_ffmpeg_with_cancel(cmd, cancel_event=cancel_event)
+    ret_code, err_msg = run_ffmpeg_with_cancel(
+        cmd,
+        cancel_event=cancel_event,
+        duration_sec=duration_sec,
+        progress_callback=progress_callback,
+    )
     if ret_code != 0:
         tail_err = err_msg.splitlines()[-1] if err_msg else "알 수 없는 ffmpeg 오류"
         raise RuntimeError(f"ffmpeg 오디오 추출 실패: {tail_err}")
@@ -158,6 +201,8 @@ def build_preview_mp3(
     wav_paths: list[Path],
     dest_mp3_path: Path,
     cancel_event: Optional[threading.Event] = None,
+    duration_sec: float = 0.0,
+    progress_callback: Optional[Callable[[float], None]] = None,
 ) -> bool:
     """여러 트랙 WAV를 64kbps 경량 MP3 미리듣기 파일로 병합 저장한다."""
     valid_wavs = [p for p in wav_paths if p and p.exists()]
@@ -198,7 +243,12 @@ def build_preview_mp3(
             str(dest_mp3_path),
         ]
 
-    ret_code, err_msg = run_ffmpeg_with_cancel(cmd, cancel_event=cancel_event)
+    ret_code, err_msg = run_ffmpeg_with_cancel(
+        cmd,
+        cancel_event=cancel_event,
+        duration_sec=duration_sec,
+        progress_callback=progress_callback,
+    )
     if ret_code == 0 and dest_mp3_path.exists() and dest_mp3_path.stat().st_size > 0:
         return True
     dest_mp3_path.unlink(missing_ok=True)

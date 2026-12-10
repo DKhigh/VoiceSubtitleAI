@@ -2,7 +2,8 @@
     [ValidateSet("2b", "nano")]
     [string]$Model = "2b",
     [int]$Port = 8000,
-    [double]$GpuMemUtil = 0.80
+    [double]$GpuMemUtil = 0.80,
+    [switch]$ForceRecreate
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,8 +72,12 @@ $TotalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $Image = "vllm/vllm-openai:cohere-asr-v2"
 $ContainerName = "cohere-asr-vllm"
 $HfCache = Join-Path $env:USERPROFILE ".cache\huggingface"
-if (-not (Test-Path $HfCache)) {
-    New-Item -ItemType Directory -Path $HfCache -Force | Out-Null
+$VllmCache = Join-Path $env:USERPROFILE ".cache\vllm"
+$TritonCache = Join-Path $env:USERPROFILE ".cache\triton"
+foreach ($dir in @($HfCache, $VllmCache, $TritonCache)) {
+    if (-not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
 }
 
 if ($Model -eq "nano") {
@@ -165,47 +170,91 @@ try {
     }
 } catch {}
 
-Write-Host "[vLLM 1/3] 기존 컨테이너 정리 ($ContainerName)..." -ForegroundColor Cyan
-$prevPref = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-docker rm -f $ContainerName 2>$null | Out-Null
-$ErrorActionPreference = $prevPref
+# 기존 컨테이너 재사용 가능 여부 확인 (동일 모델 + vLLM 캐시 마운트 보유 시 docker start로 빠른 재기동)
+$reusedContainer = $false
+if (-not $ForceRecreate) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $existingArgs = (docker inspect -f "{{join .Args `" `"}}" $ContainerName 2>$null)
+    $existingMounts = (docker inspect -f "{{range .Mounts}}{{.Destination}} {{end}}" $ContainerName 2>$null)
+    $existingRunning = (docker inspect -f "{{.State.Running}}" $ContainerName 2>$null)
+    $ErrorActionPreference = $prevPref
 
-$KernelConfig = '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
-$CompileConfig = "{`"custom_ops`":[`"none`",`"+rotary_embedding`",`"+silu_and_mul`"],`"max_cudagraph_capture_size`":$CudaGraphMax,`"decode_cudagraph_capture_request_sizes`":$CudaGraphSizes}"
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    $KernelConfigArg = $KernelConfig.Replace('"', '\"')
-    $CompileConfigArg = $CompileConfig.Replace('"', '\"')
-} else {
-    $KernelConfigArg = $KernelConfig
-    $CompileConfigArg = $CompileConfig
+    $hasSameModel = ($existingArgs -and ($existingArgs -match [regex]::Escape($ModelId)))
+    $hasCacheMounts = ($existingMounts -and ($existingMounts -match "/root/\.cache/vllm") -and ($existingMounts -match "/root/\.triton"))
+
+    if ($hasSameModel -and $hasCacheMounts) {
+        if ($existingRunning -eq "true") {
+            Write-Host "[vLLM 1/3] 기존 컨테이너가 이미 실행 중입니다 ($ContainerName)." -ForegroundColor Green
+            $reusedContainer = $true
+        } else {
+            Write-Host "[vLLM 1/3] 기존 컨테이너 재사용 (캐시 유지): $ContainerName" -ForegroundColor Cyan
+            Write-Host "[vLLM 2/3] docker start 실행 중..." -ForegroundColor Cyan
+            docker start $ContainerName | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $reusedContainer = $true
+            }
+        }
+    }
 }
 
-Write-Host "[vLLM 2/3] 컨테이너 시작: $ModelId (Port=$Port, VRAM=$GpuMemUtil, MaxSeqs=$MaxNumSeqs)" -ForegroundColor Cyan
-docker run -d `
-    --name $ContainerName `
-    --gpus all `
-    --ipc host `
-    -p "${Port}:8000" `
-    -v "${HfCache}:/root/.cache/huggingface" `
-    -e VLLM_USE_V2_MODEL_RUNNER=1 `
-    -e VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3 `
-    -e VLLM_MAX_AUDIO_DECODE_DURATION_S=4000 `
-    -e VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=700 `
-    -e VLLM_MAX_AUDIO_DECODE_BYTES=536870912 `
-    $Image `
-    $ModelId `
-    --served-model-name cohere `
-    --trust-remote-code `
-    --max-num-seqs $MaxNumSeqs `
-    --max-num-batched-tokens $MaxBatchedTokens `
-    --gpu-memory-utilization $GpuMemUtil `
-    --kernel-config $KernelConfigArg `
-    --compilation-config $CompileConfigArg
+if (-not $reusedContainer) {
+    Write-Host "[vLLM 1/3] 기존 컨테이너 정리 ($ContainerName)..." -ForegroundColor Cyan
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    docker rm -f $ContainerName 2>$null | Out-Null
+    $ErrorActionPreference = $prevPref
 
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] docker run 실패 (exit=$LASTEXITCODE)" -ForegroundColor Red
-    exit 1
+    $KernelConfig = '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
+    $CompileConfig = "{`"custom_ops`":[`"none`",`"+rotary_embedding`",`"+silu_and_mul`"],`"max_cudagraph_capture_size`":$CudaGraphMax,`"decode_cudagraph_capture_request_sizes`":$CudaGraphSizes}"
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        $KernelConfigArg = $KernelConfig.Replace('"', '\"')
+        $CompileConfigArg = $CompileConfig.Replace('"', '\"')
+    } else {
+        $KernelConfigArg = $KernelConfig
+        $CompileConfigArg = $CompileConfig
+    }
+
+    # 로컬 HF 캐시에 모델 스냅샷이 이미 있으면 HF_HUB_OFFLINE=1로 불필요한 온라인 조회 생략
+    $hfModelDirName = "models--" + ($ModelId -replace "/", "--")
+    $hfSnapshotPath = Join-Path $HfCache ("hub\" + $hfModelDirName + "\snapshots")
+    $hfOfflineVal = "0"
+    if (Test-Path $hfSnapshotPath) {
+        $snapItems = Get-ChildItem -Path $hfSnapshotPath -ErrorAction SilentlyContinue
+        if ($snapItems -and $snapItems.Count -gt 0) {
+            $hfOfflineVal = "1"
+        }
+    }
+
+    Write-Host "[vLLM 2/3] 새 컨테이너 시작 (캐시 영구 마운트, Offline=$hfOfflineVal): $ModelId" -ForegroundColor Cyan
+    docker run -d `
+        --name $ContainerName `
+        --gpus all `
+        --ipc host `
+        -p "${Port}:8000" `
+        -v "${HfCache}:/root/.cache/huggingface" `
+        -v "${VllmCache}:/root/.cache/vllm" `
+        -v "${TritonCache}:/root/.triton" `
+        -e "HF_HUB_OFFLINE=$hfOfflineVal" `
+        -e VLLM_USE_V2_MODEL_RUNNER=1 `
+        -e VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3 `
+        -e VLLM_MAX_AUDIO_DECODE_DURATION_S=4000 `
+        -e VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=700 `
+        -e VLLM_MAX_AUDIO_DECODE_BYTES=536870912 `
+        $Image `
+        $ModelId `
+        --served-model-name cohere `
+        --trust-remote-code `
+        --max-num-seqs $MaxNumSeqs `
+        --max-num-batched-tokens $MaxBatchedTokens `
+        --gpu-memory-utilization $GpuMemUtil `
+        --kernel-config $KernelConfigArg `
+        --compilation-config $CompileConfigArg
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] docker run 실패 (exit=$LASTEXITCODE)" -ForegroundColor Red
+        exit 1
+    }
 }
 
 Write-Host "[vLLM 3/3] 서버 기동 대기 중 (모델 캐시 로드 및 GPU 워밍업)..." -ForegroundColor Yellow

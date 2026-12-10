@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Callable, Optional
 import numpy as np
 import torch
 from silero_vad import get_speech_timestamps, load_silero_vad
@@ -30,16 +31,18 @@ class CpuVadSplitter:
         self.pad_ms = pad_ms
         self.min_chunk_sec = min_chunk_sec
 
-    def split(self, wav: np.ndarray) -> list[VadChunk]:
+    def split(
+        self,
+        wav: np.ndarray,
+        progress_callback: Optional[Callable[[float], None]] = None,
+    ) -> list[VadChunk]:
         if wav is None or wav.size == 0:
             return []
         mono = np.ascontiguousarray(wav, dtype=np.float32)
         if mono.ndim > 1:
             mono = mono.mean(axis=1)
 
-        stamps = get_speech_timestamps(
-            torch.from_numpy(mono),
-            self.model,
+        vad_kwargs = dict(
             sampling_rate=self.sr,
             threshold=0.45,
             min_speech_duration_ms=250,
@@ -47,6 +50,20 @@ class CpuVadSplitter:
             speech_pad_ms=self.pad_ms,
             return_seconds=False,
         )
+        tensor = torch.from_numpy(mono)
+        if progress_callback is not None:
+            try:
+                stamps = get_speech_timestamps(
+                    tensor,
+                    self.model,
+                    progress_tracking_callback=progress_callback,
+                    **vad_kwargs,
+                )
+            except TypeError:
+                stamps = get_speech_timestamps(tensor, self.model, **vad_kwargs)
+                progress_callback(100.0)
+        else:
+            stamps = get_speech_timestamps(tensor, self.model, **vad_kwargs)
         if not stamps:
             return []
 

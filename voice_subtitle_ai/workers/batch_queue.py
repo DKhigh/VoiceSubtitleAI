@@ -20,6 +20,12 @@ from ..storage.repository import SubtitleRepository
 from ..stt.client import SttDaemonClient, build_segments_from_words, merge_segments_by_sentence
 
 
+def _fmt_elapsed_short(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    m, s = divmod(sec, 60)
+    return f"{m:02d}:{s:02d}"
+
+
 class EventBus:
     """FastAPI SSE 클라이언트들에게 실시간 작업/데몬 이벤트를 브로드캐스트한다."""
 
@@ -239,36 +245,92 @@ class BatchQueueManager:
             tmp_path = Path(tmp_dir)
             extracted_wavs: list[tuple[int, str, Path]] = []
 
-            for t_info in tracks:
+            total_tracks = max(1, len(tracks))
+            _last_ff_emit = [0.0, -1, 0]
+            for track_pos, t_info in enumerate(tracks, start=1):
                 if self._is_cancelled(job_id):
                     raise InterruptedError()
+                _update(
+                    "running",
+                    f"오디오 추출 중... ({track_pos}/{total_tracks} 트랙 · 0%)",
+                    completed_chunks=int((track_pos - 1) * 100 / total_tracks),
+                    total_chunks=100,
+                )
                 t_idx = int(t_info["audioIndex"])
                 sp_label = str(t_info.get("label") or (f"트랙 {t_idx + 1}" if is_multi else ""))
                 wav_out = tmp_path / f"track_{t_idx}.wav"
+
+                def _on_ffmpeg_progress(local_pct: float, _t_pos: int = track_pos):
+                    overall = int(min(100.0, max(0.0, (((_t_pos - 1) + (float(local_pct) / 100.0)) / total_tracks) * 100.0)))
+                    now_t = time.perf_counter()
+                    if overall == 100 or (overall - _last_ff_emit[1] >= 3 and (now_t - _last_ff_emit[0]) >= 0.4):
+                        _last_ff_emit[0] = now_t
+                        _last_ff_emit[1] = overall
+                        el = _fmt_elapsed_short(now_t - _t_ffmpeg0)
+                        _update(
+                            "running",
+                            f"오디오 추출 중... ({overall}% · 경과 {el})",
+                            completed_chunks=overall,
+                            total_chunks=100,
+                        )
+                    if overall >= _last_ff_emit[2] + 50 and overall < 100:
+                        _last_ff_emit[2] = overall
+                        app_logger.info(f"[JOB #{job_id}] FFMPEG_WAV_PROGRESS {overall}% ({now_t - _t_ffmpeg0:.1f}s)")
+
                 extract_wav_16k(
                     src_path,
                     wav_out,
                     audio_stream_index=(t_idx if is_multi else None),
                     cancel_event=cancel_evt,
+                    duration_sec=duration_sec,
+                    progress_callback=_on_ffmpeg_progress,
                 )
                 extracted_wavs.append((t_idx, sp_label, wav_out))
 
             _dt_ffmpeg = time.perf_counter() - _t_ffmpeg0
             app_logger.info(f"[JOB #{job_id}] FFMPEG_WAV done in {_dt_ffmpeg:.2f}s (tracks={len(extracted_wavs)})")
             _t_prev0 = time.perf_counter()
+            _update("running", "미리듣기 오디오(MP3) 생성 중... (0%)", completed_chunks=0, total_chunks=100)
+            _last_prev_emit = [0.0, -1, 0]
+
+            def _on_preview_progress(local_pct: float):
+                overall = int(min(100.0, max(0.0, float(local_pct))))
+                now_t = time.perf_counter()
+                if overall == 100 or (overall - _last_prev_emit[1] >= 3 and (now_t - _last_prev_emit[0]) >= 0.4):
+                    _last_prev_emit[0] = now_t
+                    _last_prev_emit[1] = overall
+                    el = _fmt_elapsed_short(now_t - _t_prev0)
+                    _update(
+                        "running",
+                        f"미리듣기 오디오(MP3) 생성 중... ({overall}% · 경과 {el})",
+                        completed_chunks=overall,
+                        total_chunks=100,
+                    )
+                if overall >= _last_prev_emit[2] + 50 and overall < 100:
+                    _last_prev_emit[2] = overall
+                    app_logger.info(f"[JOB #{job_id}] PREVIEW_MP3_PROGRESS {overall}% ({now_t - _t_prev0:.1f}s)")
+
             # 미리듣기 경량 MP3 생성 (멀티트랙 또는 keep_preview 정책 대응)
             preview_dest = AUDIO_CACHE_DIR / f"{rec_id}.mp3"
-            has_preview = build_preview_mp3([w for _, _, w in extracted_wavs], preview_dest, cancel_event=cancel_evt)
+            has_preview = build_preview_mp3(
+                [w for _, _, w in extracted_wavs],
+                preview_dest,
+                cancel_event=cancel_evt,
+                duration_sec=duration_sec,
+                progress_callback=_on_preview_progress,
+            )
             if has_preview:
                 self.repo.update_recording(rec_id, preview_path=str(preview_dest), audio_status="available")
 
             _dt_prev = time.perf_counter() - _t_prev0
             app_logger.info(f"[JOB #{job_id}] PREVIEW_MP3 done in {_dt_prev:.2f}s (ok={has_preview})")
             _t_vad0 = time.perf_counter()
-            _update("running", "CPU Silero VAD 음성 구간 분할 중...")
+            _update("running", "CPU Silero VAD 음성 구간 분할 중... (0%)", completed_chunks=0, total_chunks=100)
             vad = self._get_vad()
             all_vad_tasks: list[tuple[int, str, VadChunk]] = []
-            for t_idx, sp_label, wav_p in extracted_wavs:
+            num_wavs = max(1, len(extracted_wavs))
+            _last_vad_emit = [0.0, -1, 0]
+            for wav_idx, (t_idx, sp_label, wav_p) in enumerate(extracted_wavs):
                 if self._is_cancelled(job_id):
                     raise InterruptedError()
                 wav_np, _ = sf.read(str(wav_p), dtype="float32")
@@ -277,7 +339,25 @@ class BatchQueueManager:
                 if duration_sec <= 0 and wav_np.size > 0:
                     duration_sec = round(wav_np.size / 16000.0, 2)
                     self.repo.update_recording(rec_id, duration_sec=duration_sec)
-                chunks = vad.split(wav_np)
+
+                def _on_vad_progress(local_pct: float, _w_idx: int = wav_idx):
+                    overall = int(min(100.0, max(0.0, ((_w_idx + (float(local_pct) / 100.0)) / num_wavs) * 100.0)))
+                    now_t = time.perf_counter()
+                    if overall == 100 or (overall - _last_vad_emit[1] >= 2 and (now_t - _last_vad_emit[0]) >= 0.35):
+                        _last_vad_emit[0] = now_t
+                        _last_vad_emit[1] = overall
+                        el = _fmt_elapsed_short(now_t - _t_vad0)
+                        _update(
+                            "running",
+                            f"CPU Silero VAD 음성 구간 분할 중... ({overall}% · 경과 {el})",
+                            completed_chunks=overall,
+                            total_chunks=100,
+                        )
+                    if overall >= _last_vad_emit[2] + 25 and overall < 100:
+                        _last_vad_emit[2] = overall
+                        app_logger.info(f"[JOB #{job_id}] SILERO_VAD_PROGRESS {overall}% ({now_t - _t_vad0:.1f}s)")
+
+                chunks = vad.split(wav_np, progress_callback=_on_vad_progress)
                 for c in chunks:
                     all_vad_tasks.append((t_idx, sp_label, c))
 
@@ -367,9 +447,14 @@ class BatchQueueManager:
                 done_count = min(batch_start + len(batch_slice), total_chunks)
                 if checkpoint_batch:
                     self.repo.append_segments_checkpoint(rec_id, checkpoint_batch)
+                _stt_el = max(0.01, time.perf_counter() - _t_stt0)
+                _eta_txt = ""
+                if 0 < done_count < total_chunks:
+                    _eta_sec = (_stt_el / done_count) * (total_chunks - done_count)
+                    _eta_txt = f" · 남은 약 {_fmt_elapsed_short(_eta_sec)}"
                 _update(
                     "running",
-                    f"음성 인식 중... ({done_count}/{total_chunks})",
+                    f"음성 인식 중... ({done_count}/{total_chunks} · 경과 {_fmt_elapsed_short(_stt_el)}{_eta_txt})",
                     completed_chunks=done_count,
                 )
                 if done_count == total_chunks or (batch_start // batch_size) % 3 == 0:
@@ -380,6 +465,7 @@ class BatchQueueManager:
             _stt_xrt = (duration_sec / _dt_stt) if duration_sec > 0 else 0.0
             app_logger.info(f"[JOB #{job_id}] STT_DONE in {_dt_stt:.2f}s (speed={_stt_xrt:.1f}x RT, segments={len(collected_segments)})")
             _t_post0 = time.perf_counter()
+            _update("running", "문장 정리 및 용어집 후처리 중...", completed_chunks=total_chunks, total_chunks=max(1, total_chunks))
             # 멀티트랙인 경우 시간순으로 정렬 후, VAD 청크 경계 등에서 끊긴 미완성 문장 병합
             collected_segments.sort(key=lambda s: (s["start_sec"], s["end_sec"], s["track_index"]))
             collected_segments = merge_segments_by_sentence(collected_segments)

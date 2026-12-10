@@ -155,9 +155,11 @@ export const BatchQueueDrawer: React.FC<Props> = ({
                 <input
                   type="file"
                   multiple
+                  accept=".mp3,.wav,.m4a,.flac,.ogg,.opus,.aac,.wma,.mp4,.mkv,.webm,.mov,.avi,.ts,audio/*,video/*"
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     if (e.target.files) handleFilesUpload(e.target.files);
+                    e.target.value = '';
                   }}
                 />
               </label>
@@ -250,7 +252,7 @@ export const BatchQueueDrawer: React.FC<Props> = ({
                       </span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <span style={{ fontSize: 12, color: '#93c5fd' }}>
-                          {j.stage_message} {j.total_chunks > 0 ? `(${pct}%)` : ''}
+                          {j.stage_message} {j.total_chunks > 0 && !j.stage_message.includes('%') ? `(${pct}%)` : ''}
                         </span>
                         {(j.status === 'queued' || j.status === 'running') && (
                           <button type="button" onClick={() => api.cancelJob(j.id).then(onJobsChanged)} style={{ padding: '4px 8px' }}>
