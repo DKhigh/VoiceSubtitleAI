@@ -297,6 +297,21 @@ export function App() {
                     onJumpSec={(sec) => audioSync.jumpTo(activeRec.id, sec)}
                     onSaveSegment={handleSaveSegment}
                     onDeleteSegment={handleDeleteSegment}
+                    onMergeSentences={async () => {
+                      setBusy(true);
+                      try {
+                        const res = await api.mergeSentences(activeRec.id);
+                        setActiveRec(res.recording);
+                        setDiffRefreshKey((k) => k + 1);
+                        setBannerMsg(
+                          res.mergedCount > 0
+                            ? `문장 정리 완료: ${res.beforeCount}줄 → ${res.afterCount}줄 (${res.mergedCount}개 구간 병합)`
+                            : '이미 문장 단위로 정리되어 있어요'
+                        );
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
                     onSimpleReplace={async () => {
                       setBusy(true);
                       try {

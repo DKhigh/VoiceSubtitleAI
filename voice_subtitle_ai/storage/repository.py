@@ -390,6 +390,20 @@ class SubtitleRepository:
                 self.conn.commit()
             return changed
 
+    def merge_recording_sentences(self, recording_id: int) -> tuple[int, int]:
+        """기존 녹음의 자막 세그먼트를 문장 단위로 재병합한다 (타임라인 시작 시점 유지)."""
+        from ..stt.client import merge_segments_by_sentence
+
+        segs = self.get_segments(recording_id)
+        before_count = len(segs)
+        if before_count <= 1:
+            return before_count, before_count
+        merged = merge_segments_by_sentence(segs)
+        after_count = len(merged)
+        if after_count < before_count:
+            self.replace_recording_segments(recording_id, merged)
+        return before_count, after_count
+
     def apply_glossary_rules_to_recording(self, recording_id: int, glossary_path: str) -> int:
         with self._lock:
             rows = self.conn.execute(

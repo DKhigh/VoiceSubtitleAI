@@ -431,6 +431,20 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+    @api_app.post("/api/recordings/{recording_id}/merge-sentences")
+    def api_merge_sentences(recording_id: int):
+        rec = service.repo.get_recording(recording_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="녹음을 찾을 수 없습니다.")
+        before_cnt, after_cnt = service.repo.merge_recording_sentences(recording_id)
+        updated = service.repo.get_recording(recording_id)
+        return {
+            "beforeCount": before_cnt,
+            "afterCount": after_cnt,
+            "mergedCount": max(0, before_cnt - after_cnt),
+            "recording": updated,
+        }
+
     @api_app.post("/api/recordings/{recording_id}/simple-replace")
     def api_simple_replace(recording_id: int):
         cfg = service.get_settings()

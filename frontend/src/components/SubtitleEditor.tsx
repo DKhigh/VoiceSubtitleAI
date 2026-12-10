@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Award, Check, Download, FolderOutput, Sparkles, Trash2, Wand2, X } from 'lucide-react';
+import { AlertTriangle, AlignLeft, Award, Check, Download, FolderOutput, Sparkles, Trash2, Wand2, X } from 'lucide-react';
 import { formatTimeShort } from '../api';
 import { RecordingDetail, SegmentItem } from '../types';
 
@@ -9,6 +9,7 @@ interface Props {
   onJumpSec: (sec: number) => void;
   onSaveSegment: (segmentId: number, newText: string) => void;
   onDeleteSegment: (segmentId: number) => void;
+  onMergeSentences: () => void;
   onSimpleReplace: () => void;
   onOllamaPostprocess: () => void;
   onSaveToOutput: () => void;
@@ -22,6 +23,7 @@ export const SubtitleEditor: React.FC<Props> = ({
   onJumpSec,
   onSaveSegment,
   onDeleteSegment,
+  onMergeSentences,
   onSimpleReplace,
   onOllamaPostprocess,
   onSaveToOutput,
@@ -64,6 +66,9 @@ export const SubtitleEditor: React.FC<Props> = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button type="button" onClick={onMergeSentences} disabled={isBusy} title="중간에 끊긴 줄을 문장 단위로 합칩니다 (타임라인 유지)">
+            <AlignLeft size={14} /> 문장 정리
+          </button>
           <button type="button" onClick={onSimpleReplace} disabled={isBusy} title="glossary.txt 확정 치환(->)을 즉시 적용합니다">
             <Wand2 size={14} /> 단순 치환 실행 (0.1초)
           </button>

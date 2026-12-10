@@ -1,7 +1,7 @@
 {
   "server_host": "127.0.0.1",
-  "server_port": 7866,
-  "model_id": "CohereLabs/cohere-transcribe-2.0@4bit",
+  "server_port": 8000,
+  "model_id": "CohereLabs/cohere-transcribe-2.0-vllm",
   "language": "ko",
   "transcript_mode": "clean",
   "ptt_hotkey": {

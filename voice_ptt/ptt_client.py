@@ -1181,7 +1181,10 @@ class VoicePttApp:
     def getServerBaseUrl(self):
         # 현재 설정된 로컬 추론 서버 기본 URL을 반환함
         with self.configLock:
-            return f"http://{self.config['server_host']}:{self.config['server_port']}"
+            port = int(self.config.get("server_port", 8000) or 8000)
+            if port == 7866:
+                port = 8000
+            return f"http://{self.config['server_host']}:{port}"
 
     def getConfigSnapshot(self):
         # 스레드 안전하게 현재 설정 복사본을 반환함
@@ -1219,137 +1222,33 @@ class VoicePttApp:
             self.mutexHandle = None
 
     def _fetchServerHealth(self):
-        # 로컬 추론 서버 /health 상태를 조회함
+        # 공유 vLLM 서버 /health 상태를 조회함 (vLLM /health는 빈 본문 HTTP 200 반환)
         try:
             resp = requests.get(f"{self.getServerBaseUrl()}/health", timeout=1.5)
             if resp.status_code == 200:
-                return resp.json()
+                return {
+                    "ready": True,
+                    "status": "ok",
+                    "backend": "vllm",
+                    "gpuName": "NVIDIA GPU (vLLM)",
+                    "modelId": "CohereLabs/cohere-transcribe-2.0-vllm",
+                    "vramAllocatedMb": 0.0,
+                }
         except Exception:
             pass
         return None
 
     def _startServerAndWaitWithSplash(self):
-        # 서버가 떠 있지 않으면 공유 STT 데몬(없으면 기존 server.py)을 백그라운드로 실행하고 초기 모델 로딩 창을 표시함
+        # vLLM 전용 모드: 구버전 stt_daemon/server.py를 띄우지 않고 vLLM 서버 연결만 엄격히 확인함
         health = self._fetchServerHealth()
-        if health is None:
-            creationFlags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if self.sharedDaemonScript.exists():
-                clientLogger.info("공유 GPU STT 데몬(stt_daemon/main.py)을 백그라운드로 시작함")
-                self.serverProc = subprocess.Popen(
-                    [sys.executable, str(self.sharedDaemonScript)],
-                    cwd=str(self.sharedDaemonScript.parent.parent),
-                    creationflags=creationFlags,
-                )
-            else:
-                serverScript = baseDir / "server.py"
-                clientLogger.info("로컬 추론 서버(server.py)를 백그라운드로 시작함")
-                self.serverProc = subprocess.Popen(
-                    [sys.executable, str(serverScript)],
-                    cwd=str(baseDir),
-                    creationflags=creationFlags,
-                )
-            self.startedServerOurselves = True
-        else:
-            self.isSharedDaemon = health.get("daemonVersion") == "shared-v1"
-            clientLogger.info(
-                "이미 실행 중인 공유 STT 데몬에 연결함" if self.isSharedDaemon else "이미 실행 중인 로컬 추론 서버에 연결함"
-            )
-
-        splashWin = tk.Toplevel(self.root)
-        splashWin.title("VoicePTT 시작 중")
-        splashWin.resizable(False, False)
-        splashWin.attributes("-topmost", True)
-
-        winW, winH = 380, 128
-        posX = max(0, (splashWin.winfo_screenwidth() - winW) // 2)
-        posY = max(0, (splashWin.winfo_screenheight() - winH) // 2)
-        splashWin.geometry(f"{winW}x{winH}+{posX}+{posY}")
-
-        frame = ttk.Frame(splashWin, padding=18)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(frame, text="VoicePTT 준비 중...", font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
-        statusVar = tk.StringVar(value="로컬 GPU 추론 서버를 확인하고 있어요...")
-        ttk.Label(frame, textvariable=statusVar, font=("Malgun Gothic", 9)).pack(anchor="w", pady=(6, 10))
-        progBar = ttk.Progressbar(frame, mode="indeterminate", length=340)
-        progBar.pack(fill="x")
-        progBar.start(12)
-
-        bootResult = {"ready": False, "error": ""}
-
-        def onCancelSplash():
-            bootResult["error"] = "CANCELLED"
-            try:
-                progBar.stop()
-                splashWin.destroy()
-            except Exception:
-                pass
-
-        splashWin.protocol("WM_DELETE_WINDOW", onCancelSplash)
-
-        def pollLoop():
-            if bootResult["error"] == "CANCELLED":
-                return
-
-            if self.serverProc is not None and self.serverProc.poll() is not None:
-                bootResult["error"] = (
-                    "로컬 GPU 추론 서버가 시작 중 종료되었어요. NVIDIA CUDA GPU가 사용 가능한지, "
-                    "또는 D:\\VoiceSubtitleAI\\voice_ptt\\voice_ptt.log 내용을 확인해 주세요."
-                )
-                try:
-                    progBar.stop()
-                    splashWin.destroy()
-                except Exception:
-                    pass
-                return
-
-            healthData = self._fetchServerHealth()
-            if healthData is not None:
-                if healthData.get("daemonVersion") == "shared-v1":
-                    self.isSharedDaemon = True
-                statusStr = healthData.get("status", "loading")
-                if healthData.get("ready"):
-                    bootResult["ready"] = True
-                    try:
-                        progBar.stop()
-                        splashWin.destroy()
-                    except Exception:
-                        pass
-                    return
-                if statusStr == "error":
-                    bootResult["error"] = healthData.get("errorMessage") or "GPU 모델 로드에 실패했어요."
-                    try:
-                        progBar.stop()
-                        splashWin.destroy()
-                    except Exception:
-                        pass
-                    return
-                loadMsg = healthData.get("loadingMessage")
-                if loadMsg:
-                    statusVar.set(loadMsg)
-
-            splashWin.after(150, pollLoop)
-
-        splashWin.after(100, pollLoop)
-        self.root.wait_window(splashWin)
-
-        if bootResult["ready"]:
-            if self.isSharedDaemon:
-                try:
-                    requests.post(
-                        f"{self.getServerBaseUrl()}/v1/clients/register",
-                        json={"client_id": "voice_ptt", "pid": os.getpid()},
-                        timeout=2.0,
-                    )
-                except Exception as exc:
-                    clientLogger.warning(f"공유 STT 데몬 클라이언트 등록 실패: {exc}")
+        if health is not None and health.get("ready"):
+            clientLogger.info(f"공유 vLLM 서버에 연결 완료: {self.getServerBaseUrl()}")
             return True
 
-        if bootResult["error"] == "CANCELLED":
-            clientLogger.info("사용자가 초기 로딩 창을 닫아 종료함")
-            return False
-
-        errText = bootResult["error"] or "로컬 추론 서버 준비가 완료되지 않았어요."
+        errText = (
+            f"vLLM 서버({self.getServerBaseUrl()})에 연결할 수 없어요.\n"
+            "VoicePTT_실행.bat으로 실행하거나 Docker Desktop 상태를 확인해 주세요."
+        )
         clientLogger.error(errText)
         user32Dll.MessageBoxW(0, errText, "VoicePTT 오류", 0x10)
         return False
@@ -1425,37 +1324,19 @@ class VoicePttApp:
             wavBytes, cfg = item
             try:
                 baseUrl = self.getServerBaseUrl()
-                reqParams = {
-                    "language": cfg["language"],
-                    "transcript_mode": cfg["transcript_mode"],
-                    "format": "wav",
-                }
-                if self.isSharedDaemon:
-                    reqParams["profile"] = "ptt"
-                    reqParams["return_alignment"] = "false"
-                    resp = requests.post(
-                        f"{baseUrl}/v1/transcribe",
-                        params=reqParams,
-                        data=wavBytes,
-                        headers={"Content-Type": "audio/wav"},
-                        timeout=60,
-                    )
-                    if resp.status_code == 404:
-                        resp = requests.post(
-                            f"{baseUrl}/transcribe",
-                            params=reqParams,
-                            data=wavBytes,
-                            headers={"Content-Type": "audio/wav"},
-                            timeout=60,
-                        )
-                else:
-                    resp = requests.post(
-                        f"{baseUrl}/transcribe",
-                        params=reqParams,
-                        data=wavBytes,
-                        headers={"Content-Type": "audio/wav"},
-                        timeout=60,
-                    )
+                formData = [
+                    ("model", os.environ.get("VLLM_SERVED_MODEL", "cohere")),
+                    ("response_format", "json"),
+                ]
+                langVal = str(cfg.get("language") or "ko").strip()
+                if langVal and langVal.lower() != "auto":
+                    formData.append(("language", langVal))
+                resp = requests.post(
+                    f"{baseUrl}/v1/audio/transcriptions",
+                    data=formData,
+                    files={"file": ("ptt.wav", wavBytes, "audio/wav")},
+                    timeout=60,
+                )
                 if resp.status_code != 200:
                     detail = ""
                     try:
@@ -1570,20 +1451,9 @@ class VoicePttApp:
         except Exception:
             pass
 
-        if self.isSharedDaemon:
-            try:
-                requests.post(
-                    f"{self.getServerBaseUrl()}/v1/clients/unregister",
-                    json={"client_id": "voice_ptt", "pid": os.getpid()},
-                    timeout=2.0,
-                )
-            except Exception:
-                pass
-        else:
-            try:
-                requests.post(f"{self.getServerBaseUrl()}/shutdown", timeout=2.5)
-            except Exception:
-                pass
+        # 공유 vLLM 서버는 VoiceSubtitleAI와 공용이므로 VoicePTT 종료 시 내리지 않음
+        if False:
+            pass
 
             if self.serverProc is not None:
                 try:

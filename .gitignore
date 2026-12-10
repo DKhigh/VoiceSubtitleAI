@@ -56,3 +56,5 @@ apply_*.py
 fix_*.py
 consolidate_*.py
 setup_git_*.py
+
+*.patch

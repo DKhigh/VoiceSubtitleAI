@@ -16,7 +16,7 @@ from ..core.logger import app_logger
 from ..postprocess.glossary import apply_simple_glossary_postprocess
 from ..postprocess.ollama import generate_title_with_ollama, postprocess_segments_with_ollama
 from ..storage.repository import SubtitleRepository
-from ..stt.client import SttDaemonClient, build_segments_from_words
+from ..stt.client import SttDaemonClient, build_segments_from_words, merge_segments_by_sentence
 
 
 class EventBus:
@@ -379,10 +379,9 @@ class BatchQueueManager:
             _stt_xrt = (duration_sec / _dt_stt) if duration_sec > 0 else 0.0
             app_logger.info(f"[JOB #{job_id}] STT_DONE in {_dt_stt:.2f}s (speed={_stt_xrt:.1f}x RT, segments={len(collected_segments)})")
             _t_post0 = time.perf_counter()
-            # 멀티트랙인 경우 시간순으로 seq_index 재정렬
+            # 멀티트랙인 경우 시간순으로 정렬 후, VAD 청크 경계 등에서 끊긴 미완성 문장 병합
             collected_segments.sort(key=lambda s: (s["start_sec"], s["end_sec"], s["track_index"]))
-            for idx, seg in enumerate(collected_segments, start=1):
-                seg["seq_index"] = idx
+            collected_segments = merge_segments_by_sentence(collected_segments)
 
             # 5계층 결정론적 전처리 (전체 자막 기반 도메인 자동 감지 + 연음/정규식/음운 퍼지 매칭)
             if simple_enabled and collected_segments:

@@ -62,6 +62,12 @@ export const api = {
       method: 'POST',
     }),
 
+  mergeSentences: (id: number) =>
+    jsonFetch<{ beforeCount: number; afterCount: number; mergedCount: number; recording: RecordingDetail }>(
+      `/api/recordings/${id}/merge-sentences`,
+      { method: 'POST' },
+    ),
+
   runSimpleReplace: (id: number) =>
     jsonFetch<{ changedCount: number; recording: RecordingDetail }>(`/api/recordings/${id}/simple-replace`, {
       method: 'POST',

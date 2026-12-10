@@ -118,7 +118,7 @@ def getDefaultConfig():
     # 기본 설정 사전 복사본을 반환함
     return {
         "server_host": "127.0.0.1",
-        "server_port": 7866,
+        "server_port": 8000,
         "model_id": defaultModelId,
         "language": "ko",
         "transcript_mode": "clean",
