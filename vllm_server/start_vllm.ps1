@@ -39,9 +39,27 @@ try {
 if (-not $dockerReady) {
     Write-Host "[vLLM 0/3] Docker Desktop이 꺼져 있어 자동 실행합니다..." -ForegroundColor Yellow
     $dockerExe = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Docker\Docker\Docker Desktop.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Docker\Docker Desktop.exe"),
         (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\Docker\Docker\Docker Desktop.exe")
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+        (Join-Path $env:ProgramFiles "DockerDesktop\Docker Desktop.exe")
+    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+    if (-not $dockerExe) {
+        foreach ($regPath in @(
+            "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Docker Desktop.exe",
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Docker Desktop.exe"
+        )) {
+            try {
+                $val = (Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue).'(default)'
+                if ($val -and (Test-Path $val)) {
+                    $dockerExe = $val
+                    break
+                }
+            } catch {}
+        }
+    }
 
     if (-not $dockerExe) {
         Write-Host "[ERROR] Docker Desktop 실행 파일을 찾을 수 없습니다." -ForegroundColor Red
