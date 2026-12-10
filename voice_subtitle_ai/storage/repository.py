@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from ..core.config import DB_PATH, OUTPUT_DIR, resolve_unique_output_stem
+from ..core.config import DB_PATH, OUTPUT_DIR, resolve_unique_output_stem, sanitize_output_stem
 from ..postprocess.glossary import (
     apply_exact_glossary_rules,
     apply_simple_glossary_postprocess,
@@ -182,12 +182,12 @@ class SubtitleRepository:
         stems_to_purge: set[str] = set()
         if title:
             stems_to_purge.add(title)
-            stems_to_purge.add(sanitize_filename(title))
+            stems_to_purge.add(sanitize_output_stem(title))
         if src_fn:
             src_stem = Path(src_fn).stem
             if src_stem:
                 stems_to_purge.add(src_stem)
-                stems_to_purge.add(sanitize_filename(src_stem))
+                stems_to_purge.add(sanitize_output_stem(src_stem))
         for st in stems_to_purge:
             if not st:
                 continue

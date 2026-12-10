@@ -209,13 +209,18 @@ export function App() {
             if (activeId === id) setActiveRec(updated);
           }}
           onDelete={async (id) => {
-            await api.deleteRecording(id);
-            const recs = await loadRecordings();
-            if (activeId === id) {
-              const nextId = recs[0]?.id ?? null;
-              setActiveId(nextId);
-              if (nextId) loadDetail(nextId);
-              else setActiveRec(null);
+            try {
+              await api.deleteRecording(id);
+              const recs = await loadRecordings();
+              if (activeId === id) {
+                const nextId = recs[0]?.id ?? null;
+                setActiveId(nextId);
+                if (nextId) loadDetail(nextId);
+                else setActiveRec(null);
+              }
+              setBannerMsg('자막을 삭제했어요');
+            } catch (err: any) {
+              setBannerMsg(`삭제 실패: ${err?.message || '알 수 없는 오류'}`);
             }
           }}
           searchQuery={searchQuery}
