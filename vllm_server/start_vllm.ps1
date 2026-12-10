@@ -7,6 +7,67 @@
 
 $ErrorActionPreference = "Stop"
 
+function Format-Elapsed {
+    param([double]$Seconds)
+    $ts = [TimeSpan]::FromSeconds([Math]::Max(0, [int][Math]::Floor($Seconds)))
+    return ("{0:00}:{1:00}" -f ([int]$ts.TotalMinutes), $ts.Seconds)
+}
+
+function Write-InlineProgress {
+    param(
+        [int]$Percent,
+        [double]$ElapsedSec,
+        [string]$Stage
+    )
+    $pct = [Math]::Min(100, [Math]::Max(0, $Percent))
+    $barWidth = 20
+    $filled = [int][Math]::Round(($pct / 100.0) * $barWidth)
+    $bar = ("#" * $filled) + ("." * ($barWidth - $filled))
+    $elapsed = Format-Elapsed -Seconds $ElapsedSec
+    $line = "  [$bar] {0,3}% | 경과 $elapsed | $Stage" -f $pct
+    $padded = $line.PadRight(88)
+    Write-Host -NoNewline ("`r" + $padded) -ForegroundColor Cyan
+}
+
+function Get-VllmLogStage {
+    param(
+        [string]$Name,
+        [int]$PrevPct,
+        [string]$PrevStage
+    )
+    $pct = $PrevPct
+    $stage = $PrevStage
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $logs = (docker logs --tail 35 $Name 2>&1 | Out-String)
+        if ($logs) {
+            if ($logs -match "Application startup complete|Uvicorn running|Starting vLLM API server on") {
+                $pct = [Math]::Max($pct, 92)
+                $stage = "HTTP API 서버 준비 중..."
+            } elseif ($logs -match "Capturing CUDA graphs|Graph capturing|torch\.compile|Compiling a graph|cudagraph") {
+                $pct = [Math]::Max($pct, 74)
+                $stage = "CUDA Graph 워밍업 중..."
+            } elseif ($logs -match "Model loading took|Loading weights took|init engine|KV cache") {
+                $pct = [Math]::Max($pct, 60)
+                $stage = "KV 캐시 및 엔진 초기화 중..."
+            } elseif ($logs -match "Loading safetensors|Starting to load model|Loading model weights") {
+                $pct = [Math]::Max($pct, 42)
+                $stage = "모델 가중치 VRAM 적재 중..."
+            } elseif ($logs -match "Downloading|Fetching \d+ files") {
+                $pct = [Math]::Max($pct, 30)
+                $stage = "모델 파일 다운로드 중..."
+            } elseif ($logs -match "Initializing|vLLM API server|EngineCore|Resolved architecture") {
+                $pct = [Math]::Max($pct, 20)
+                $stage = "vLLM 엔진 초기화 중..."
+            }
+        }
+    } catch {}
+    $ErrorActionPreference = $prevPref
+    return @{ Percent = $pct; Stage = $stage }
+}
+
+$TotalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $Image = "vllm/vllm-openai:cohere-asr-v2"
 $ContainerName = "cohere-asr-vllm"
 $HfCache = Join-Path $env:USERPROFILE ".cache\huggingface"
@@ -31,10 +92,13 @@ if ($Model -eq "nano") {
 
 # 0) Docker Desktop 자동 기동 및 준비 대기
 $dockerReady = $false
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
     docker info 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) { $dockerReady = $true }
 } catch {}
+$ErrorActionPreference = $prevPref
 
 if (-not $dockerReady) {
     Write-Host "[vLLM 0/3] Docker Desktop이 꺼져 있어 자동 실행합니다..." -ForegroundColor Yellow
@@ -66,21 +130,29 @@ if (-not $dockerReady) {
         exit 10
     }
     Start-Process -FilePath $dockerExe
-    for ($w = 0; $w -lt 60; $w++) {
-        Start-Sleep -Seconds 2
+    $dockerSw = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($w = 0; $w -lt 120; $w++) {
+        $estPct = [Math]::Min(95, [int](($dockerSw.Elapsed.TotalSeconds / 30.0) * 90) + 5)
+        Write-InlineProgress -Percent $estPct -ElapsedSec $dockerSw.Elapsed.TotalSeconds -Stage "Docker Desktop 엔진 부팅 대기 중..."
+        Start-Sleep -Seconds 1
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
             docker info 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) {
                 $dockerReady = $true
-                break
             }
         } catch {}
+        $ErrorActionPreference = $prevPref
+        if ($dockerReady) { break }
     }
     if (-not $dockerReady) {
+        Write-Host ""
         Write-Host "[ERROR] Docker Desktop 엔진 준비 대기 시간 초과 (120초)." -ForegroundColor Red
         exit 11
     }
-    Write-Host "[vLLM 0/3] Docker Desktop 엔진 준비 완료." -ForegroundColor Green
+    Write-InlineProgress -Percent 100 -ElapsedSec $dockerSw.Elapsed.TotalSeconds -Stage "Docker Desktop 엔진 준비 완료"
+    Write-Host ""
 }
 
 # 잔여 구버전 데몬(포트 7866)이 켜져 있으면 종료
@@ -94,7 +166,10 @@ try {
 } catch {}
 
 Write-Host "[vLLM 1/3] 기존 컨테이너 정리 ($ContainerName)..." -ForegroundColor Cyan
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 docker rm -f $ContainerName 2>$null | Out-Null
+$ErrorActionPreference = $prevPref
 
 $KernelConfig = '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
 $CompileConfig = "{`"custom_ops`":[`"none`",`"+rotary_embedding`",`"+silu_and_mul`"],`"max_cudagraph_capture_size`":$CudaGraphMax,`"decode_cudagraph_capture_request_sizes`":$CudaGraphSizes}"
@@ -133,30 +208,53 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "[vLLM 3/3] 서버 기동 대기 중 (최초 실행 시 이미지/모델 다운로드로 수 분 소요)..." -ForegroundColor Yellow
+Write-Host "[vLLM 3/3] 서버 기동 대기 중 (모델 캐시 로드 및 GPU 워밍업)..." -ForegroundColor Yellow
 $HealthUrl = "http://127.0.0.1:$Port/health"
 $Ready = $false
-for ($i = 0; $i -lt 300; $i++) {
-    $running = docker inspect -f "{{.State.Running}}" $ContainerName 2>$null
+$VllmSw = [System.Diagnostics.Stopwatch]::StartNew()
+$CurPct = 8
+$CurStage = "컨테이너 시작 중..."
+
+for ($i = 0; $i -lt 600; $i++) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $running = (docker inspect -f "{{.State.Running}}" $ContainerName 2>$null)
+    $ErrorActionPreference = $prevPref
+
     if ($running -ne "true") {
+        Write-Host ""
         Write-Host "[ERROR] 컨테이너가 기동 중 종료되었습니다." -ForegroundColor Red
         exit 2
     }
+
+    $prog = Get-VllmLogStage -Name $ContainerName -PrevPct $CurPct -PrevStage $CurStage
+    $CurPct = $prog.Percent
+    $CurStage = $prog.Stage
+    if ($CurPct -lt 95 -and ($i % 3 -eq 0)) {
+        $CurPct = [Math]::Min(95, $CurPct + 1)
+    }
+    Write-InlineProgress -Percent $CurPct -ElapsedSec $VllmSw.Elapsed.TotalSeconds -Stage $CurStage
+
     try {
-        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
+        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 1
         if ($resp.StatusCode -eq 200) {
             $Ready = $true
             break
         }
     } catch {
-        Start-Sleep -Seconds 2
+        Start-Sleep -Seconds 1
     }
 }
 
 if ($Ready) {
-    Write-Host "[READY] vLLM Cohere ASR 서버 준비 완료: http://127.0.0.1:$Port" -ForegroundColor Green
+    Write-InlineProgress -Percent 100 -ElapsedSec $VllmSw.Elapsed.TotalSeconds -Stage "서버 준비 완료!"
+    Write-Host ""
+    $totalFmt = Format-Elapsed -Seconds $TotalSw.Elapsed.TotalSeconds
+    $vllmFmt = Format-Elapsed -Seconds $VllmSw.Elapsed.TotalSeconds
+    Write-Host "[READY] vLLM Cohere ASR 서버 준비 완료: http://127.0.0.1:$Port (vLLM $vllmFmt / 전체 $totalFmt)" -ForegroundColor Green
     exit 0
 } else {
+    Write-Host ""
     Write-Host "[ERROR] 서버 기동 대기 시간 초과 (10분)." -ForegroundColor Red
     exit 3
 }
