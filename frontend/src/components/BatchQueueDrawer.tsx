@@ -262,6 +262,16 @@ export const BatchQueueDrawer: React.FC<Props> = ({
                             <RotateCw size={13} /> 재시도
                           </button>
                         )}
+                        {(j.status !== 'queued' && j.status !== 'running') && (
+                          <button
+                            type="button"
+                            title="대기열에서 제거"
+                            onClick={() => api.deleteJob(j.id).then(onJobsChanged)}
+                            style={{ padding: '4px 8px', color: '#94a3b8' }}
+                          >
+                            ✕
+                          </button>
+                        )}
                       </div>
                     </div>
                     {j.total_chunks > 0 && j.status === 'running' && (

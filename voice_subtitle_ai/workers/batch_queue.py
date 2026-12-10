@@ -375,6 +375,7 @@ class BatchQueueManager:
                         glossary_path,
                         is_multi_track=False,
                         enable_phonetic=True,
+                        source_filename=(base_title or src_path.name),
                     )
                     for out_idx, seg_pos in enumerate(non_hallu_indices):
                         new_body = tuple_out[out_idx][2]
@@ -415,19 +416,29 @@ class BatchQueueManager:
             if collected_segments:
                 self.repo.replace_recording_segments(rec_id, collected_segments)
 
-            # 선택적 AI 제목 자동 생성
+            # 선택적 AI 제목 자동 생성 + 무-LLM 자동 제목 폴백
             final_title = base_title
-            if bool(cfg.get("autoTitleEnabled", False)) and not str(job.get("output_name") or "").strip() and collected_segments:
-                _update("running", "AI 제목 생성 중...")
-                title_prompt = read_text_file_safe(cfg.get("titlePromptPath"), DEFAULT_TITLE_PROMPT_PATH, DEFAULT_TITLE_PROMPT)
-                ai_title = generate_title_with_ollama(
-                    [(s["start_sec"], s["end_sec"], s["edited_text"]) for s in collected_segments],
-                    ollama_url=cfg.get("ollamaUrl"),
-                    ollama_model=cfg.get("ollamaModel"),
-                    title_prompt_text=title_prompt,
-                    keep_alive=0,
-                )
-                if ai_title:
+            if not str(job.get("output_name") or "").strip() and collected_segments:
+                ai_title = ""
+                if bool(cfg.get("autoTitleEnabled", False)):
+                    _update("running", "AI 제목 생성 중...")
+                    title_prompt = read_text_file_safe(cfg.get("titlePromptPath"), DEFAULT_TITLE_PROMPT_PATH, DEFAULT_TITLE_PROMPT)
+                    ai_title = generate_title_with_ollama(
+                        [(s["start_sec"], s["end_sec"], s["edited_text"]) for s in collected_segments],
+                        ollama_url=cfg.get("ollamaUrl"),
+                        ollama_model=cfg.get("ollamaModel"),
+                        title_prompt_text=title_prompt,
+                        keep_alive=0,
+                    )
+                if not ai_title:
+                    try:
+                        from ..postprocess.smart_postprocess import probe_media_title, suggest_output_title
+                        full_text_for_title = "\n".join(str(s["edited_text"]) for s in collected_segments)
+                        media_title = probe_media_title(src_path)
+                        ai_title = suggest_output_title(src_path.name, full_text_for_title, media_title=media_title)
+                    except Exception:
+                        ai_title = ""
+                if ai_title and ai_title != final_title:
                     final_title = ai_title
                     self.repo.update_recording(rec_id, title=final_title)
 

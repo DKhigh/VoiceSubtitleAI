@@ -93,7 +93,7 @@ export const api = {
     }),
   cancelJob: (id: number) => jsonFetch<JobItem>(`/api/jobs/${id}/cancel`, { method: 'POST' }),
   retryJob: (id: number) => jsonFetch<JobItem>(`/api/jobs/${id}/retry`, { method: 'POST' }),
-deleteJob: (id: number) => fetch(`/api/jobs/${id}`, { method: 'DELETE' }).then((r) => r.json()),
+  deleteJob: (id: number) => jsonFetch<{ ok: boolean; deleted: number }>(`/api/jobs/${id}`, { method: 'DELETE' }),
 
   exportExternalAi: (id: number, chunk_size?: number) =>
     jsonFetch<{ chunks: ExportChunk[] }>(`/api/recordings/${id}/external-ai/export`, {

@@ -162,9 +162,14 @@ class SubtitleRepository:
 
     def delete_recording(self, recording_id: int) -> bool:
         with self._lock:
-            row = self.conn.execute("SELECT preview_path FROM recordings WHERE id = ?", (recording_id,)).fetchone()
+            row = self.conn.execute(
+                "SELECT title, source_filename, preview_path FROM recordings WHERE id = ?",
+                (recording_id,),
+            ).fetchone()
             if row is None:
                 return False
+            title = str(row["title"] or "").strip()
+            src_fn = str(row["source_filename"] or "").strip()
             p_path = row["preview_path"]
             self.conn.execute("DELETE FROM recordings WHERE id = ?", (recording_id,))
             self.conn.commit()
@@ -173,6 +178,24 @@ class SubtitleRepository:
                 Path(p_path).unlink(missing_ok=True)
             except Exception:
                 pass
+        # output 폴더에 남아 있는 자막 파일(.txt/_raw.txt/.srt/_raw.srt)도 함께 삭제해 재마이그레이션 방지
+        stems_to_purge: set[str] = set()
+        if title:
+            stems_to_purge.add(title)
+            stems_to_purge.add(sanitize_filename(title))
+        if src_fn:
+            src_stem = Path(src_fn).stem
+            if src_stem:
+                stems_to_purge.add(src_stem)
+                stems_to_purge.add(sanitize_filename(src_stem))
+        for st in stems_to_purge:
+            if not st:
+                continue
+            for suffix in (".txt", "_raw.txt", ".srt", "_raw.srt"):
+                try:
+                    (OUTPUT_DIR / f"{st}{suffix}").unlink(missing_ok=True)
+                except Exception:
+                    pass
         return True
 
     # ---------- Segments ----------
@@ -386,11 +409,19 @@ class SubtitleRepository:
                 (float(r["start_sec"]), float(r["end_sec"]), str(r["edited_text"]))
                 for r in non_hallu
             ]
+            rec_meta = self.conn.execute(
+                "SELECT title, source_filename FROM recordings WHERE id = ?",
+                (recording_id,),
+            ).fetchone()
+            src_title = ""
+            if rec_meta is not None:
+                src_title = str(rec_meta["title"] or rec_meta["source_filename"] or "")
             tuples_out, _ = apply_simple_glossary_postprocess(
                 tuples_in,
                 glossary_path,
                 is_multi_track=has_speakers,
                 enable_phonetic=True,
+                source_filename=src_title,
             )
 
             changed = 0
@@ -547,6 +578,17 @@ class SubtitleRepository:
             self.conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
             self.conn.commit()
             return self.get_job(job_id)
+
+    def delete_job(self, job_id: int) -> bool:
+        with self._lock:
+            row = self.conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return True
+            if str(row["status"]).lower() in ("queued", "running"):
+                return False
+            self.conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            self.conn.commit()
+            return True
 
     def get_next_queued_job(self) -> Optional[dict[str, Any]]:
         with self._lock:
