@@ -29,6 +29,52 @@ if ($Model -eq "nano") {
     $CudaGraphSizes = "[1,2,4,8,16,24,32]"
 }
 
+# 0) Docker Desktop 자동 기동 및 준비 대기
+$dockerReady = $false
+try {
+    docker info 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { $dockerReady = $true }
+} catch {}
+
+if (-not $dockerReady) {
+    Write-Host "[vLLM 0/3] Docker Desktop이 꺼져 있어 자동 실행합니다..." -ForegroundColor Yellow
+    $dockerExe = @(
+        (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Docker\Docker\Docker Desktop.exe")
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+    if (-not $dockerExe) {
+        Write-Host "[ERROR] Docker Desktop 실행 파일을 찾을 수 없습니다." -ForegroundColor Red
+        exit 10
+    }
+    Start-Process -FilePath $dockerExe
+    for ($w = 0; $w -lt 60; $w++) {
+        Start-Sleep -Seconds 2
+        try {
+            docker info 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $dockerReady = $true
+                break
+            }
+        } catch {}
+    }
+    if (-not $dockerReady) {
+        Write-Host "[ERROR] Docker Desktop 엔진 준비 대기 시간 초과 (120초)." -ForegroundColor Red
+        exit 11
+    }
+    Write-Host "[vLLM 0/3] Docker Desktop 엔진 준비 완료." -ForegroundColor Green
+}
+
+# 잔여 구버전 데몬(포트 7866)이 켜져 있으면 종료
+try {
+    $conns = Get-NetTCPConnection -LocalPort 7866 -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $conns) {
+        if ($c.OwningProcess -gt 0) {
+            Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
+        }
+    }
+} catch {}
+
 Write-Host "[vLLM 1/3] 기존 컨테이너 정리 ($ContainerName)..." -ForegroundColor Cyan
 docker rm -f $ContainerName 2>$null | Out-Null
 

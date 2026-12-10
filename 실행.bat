@@ -14,8 +14,9 @@ echo [1/2] Starting vLLM server...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0vllm_server\start_vllm.ps1" -Model 2b
 if not errorlevel 1 goto VLLM_OK
 
-echo [WARN] vLLM server failed to start. Check Docker Desktop.
+echo [ERROR] vLLM server failed to start. Check Docker Desktop and try again.
 pause
+exit /b 1
 
 :VLLM_OK
 echo [1/2] vLLM server ready at http://127.0.0.1:8000

@@ -1,43 +1,31 @@
-import threading
+"""vLLM 전용 STT 클라이언트 (구버전 로컬 PyTorch stt_daemon 폴백 완전 제거)."""
+
+from __future__ import annotations
+
 import os
-import subprocess
-import sys
-import time
-from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-import requests
 
-from ..core.config import BASE_DIR, DEFAULT_STT_DAEMON_URL
+from ..core.config import DEFAULT_STT_DAEMON_URL
 from ..core.logger import app_logger
+from .vllm_client import VllmSttClient
 
-DAEMON_SCRIPT = BASE_DIR / "stt_daemon" / "main.py"
+_VLLM_SINGLETON: Optional[VllmSttClient] = None
 
 
-
-# [VLLM_FASTPATH_ROUTING]
-import os as _vllm_os
-from voice_subtitle_ai.stt.vllm_client import VllmSttClient as _VllmSttClient
-_VLLM_SINGLETON: _VllmSttClient | None = None
-
-def _get_vllm_client_if_ready() -> _VllmSttClient | None:
+def _get_vllm_client() -> VllmSttClient:
     global _VLLM_SINGLETON
-    mode = _vllm_os.environ.get('STT_BACKEND', 'auto').strip().lower()
-    if mode == 'daemon':
-        return None
     if _VLLM_SINGLETON is None:
-        _VLLM_SINGLETON = _VllmSttClient()
-    if mode == 'vllm' or _VLLM_SINGLETON.is_available():
-        return _VLLM_SINGLETON
-    return None
+        _VLLM_SINGLETON = VllmSttClient()
+    return _VLLM_SINGLETON
 
-def _waveform_to_pcm16_bytes(waveform_np: np.ndarray) -> bytes:
-    """16kHz float32 파형을 경량 raw PCM16 바이트로 변환한다."""
-    if waveform_np is None or waveform_np.size == 0:
-        return b"\x00" * 32
-    arr = np.ascontiguousarray(waveform_np, dtype=np.float32)
-    return (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+def _vllm_offline_error(base_url: str) -> RuntimeError:
+    return RuntimeError(
+        f"vLLM 서버({base_url})에 연결할 수 없습니다. "
+        "Docker Desktop과 vLLM 컨테이너(cohere-asr-vllm) 상태를 확인한 뒤 실행.bat으로 다시 시작해 주세요."
+    )
 
 
 def build_segments_from_words(
@@ -93,98 +81,53 @@ def build_segments_from_words(
 
 
 class SttDaemonClient:
-    """공유 GPU STT 데몬(127.0.0.1:7866)과 통신하는 클라이언트."""
+    """vLLM(Cohere Transcribe 2.0) 전용 STT 클라이언트. 구버전 데몬 폴백을 허용하지 않는다."""
 
     def __init__(self, base_url: str = DEFAULT_STT_DAEMON_URL, client_id: str = "voice_subtitle_ai"):
-        self.base_url = str(base_url or DEFAULT_STT_DAEMON_URL).rstrip("/")
+        self.base_url = str(os.environ.get("VLLM_STT_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.client_id = client_id
-        self._session_tls = threading.local()
-
-    @property
-    def session(self) -> requests.Session:
-        sess = getattr(self._session_tls, 'session', None)
-        if sess is None:
-            sess = requests.Session()
-            self._session_tls.session = sess
-        return sess
 
     def set_base_url(self, base_url: str):
-        self.base_url = str(base_url or DEFAULT_STT_DAEMON_URL).rstrip("/")
+        # 구버전 포트(7866) 설정값이 들어와도 vLLM 엔드포인트(8000)를 유지한다.
+        url = str(base_url or "").strip().rstrip("/")
+        if url and ":7866" not in url:
+            self.base_url = url
+            _get_vllm_client().base_url = url
 
     def health(self, timeout: float = 1.5) -> Optional[dict[str, Any]]:
-        _vllm = _get_vllm_client_if_ready()
-        if _vllm is not None:
-            return {'status': 'ok', 'backend': 'vllm', 'batchSize': _vllm.max_concurrency, 'activeModel': _vllm.served_model_name}
-        try:
-            resp = self.session.get(f"{self.base_url}/health", timeout=timeout)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception:
-            pass
+        vllm = _get_vllm_client()
+        if vllm.is_available(cache_ttl_sec=2.0):
+            return {
+                "status": "ok",
+                "ready": True,
+                "backend": "vllm",
+                "device": "cuda",
+                "batchSize": vllm.max_concurrency,
+                "activeModel": vllm.served_model_name,
+                "modelId": "CohereLabs/cohere-transcribe-2.0-vllm",
+                "model": vllm.served_model_name,
+            }
         return None
 
     def ensure_running(self, wait_ready_sec: float = 120.0) -> dict[str, Any]:
-        _vh = _vllm_health_if_ready()
-        if _vh is not None:
-            return _vh
         h = self.health()
-        if h is None:
-            if not DAEMON_SCRIPT.exists():
-                raise RuntimeError(f"공유 STT 데몬 스크립트를 찾을 수 없습니다: {DAEMON_SCRIPT}")
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            app_logger.info("공유 STT 데몬이 실행 중이지 않아 백그라운드로 시작합니다.")
-            subprocess.Popen(
-                [sys.executable, str(DAEMON_SCRIPT)],
-                cwd=str(BASE_DIR),
-                creationflags=creation_flags,
-            )
-
-        deadline = time.monotonic() + wait_ready_sec
-        last_err = ""
-        while time.monotonic() < deadline:
-            h = self.health(timeout=2.0)
-            if h is not None:
-                if h.get("ready"):
-                    self.register()
-                    return h
-                if h.get("status") == "error":
-                    last_err = str(h.get("errorMessage") or "GPU 모델 로드 오류")
-                    raise RuntimeError(last_err)
-            time.sleep(0.35)
-        raise RuntimeError(last_err or "공유 STT 데몬 준비 대기 시간이 초과되었습니다.")
+        if h is not None:
+            return h
+        vllm = _get_vllm_client()
+        err = _vllm_offline_error(vllm.base_url)
+        app_logger.error(str(err))
+        raise err
 
     def register(self) -> bool:
-        try:
-            resp = self.session.post(
-                f"{self.base_url}/v1/clients/register",
-                json={"client_id": self.client_id, "pid": os.getpid()},
-                timeout=2.0,
-            )
-            return resp.status_code == 200
-        except Exception:
-            return False
+        return self.health() is not None
 
     def unregister(self) -> bool:
-        try:
-            resp = self.session.post(
-                f"{self.base_url}/v1/clients/unregister",
-                json={"client_id": self.client_id, "pid": os.getpid()},
-                timeout=2.0,
-            )
-            return resp.status_code == 200
-        except Exception:
-            return False
+        return True
 
     def switch_model(self, model_id: str, timeout: float = 180.0) -> dict[str, Any]:
-        self.ensure_running(wait_ready_sec=60.0)
-        resp = self.session.post(
-            f"{self.base_url}/v1/admin/switch-model",
-            json={"model_id": model_id},
-            timeout=timeout,
+        raise RuntimeError(
+            "vLLM 전용 모드에서는 런타임 모델 핫스왑 대신 vllm_server/start_vllm.ps1 -Model 2b|nano 로 컨테이너를 재시작해 주세요."
         )
-        if resp.status_code != 200:
-            raise RuntimeError(resp.text or f"모델 변경 실패 (HTTP {resp.status_code})")
-        return resp.json()
 
     def transcribe_chunk(
         self,
@@ -194,43 +137,10 @@ class SttDaemonClient:
         return_alignment: bool = True,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
-        pcm_bytes = _waveform_to_pcm16_bytes(waveform_np)
-
-        params = {
-            "profile": "subtitle",
-            "language": language,
-            "transcript_mode": transcript_mode,
-            "format": "pcm16",
-            "return_alignment": "true" if return_alignment else "false",
-        }
-
-        for attempt in range(2):
-            try:
-                resp = self.session.post(
-                    f"{self.base_url}/v1/transcribe",
-                    params=params,
-                    data=pcm_bytes,
-                    headers={"Content-Type": "application/octet-stream"},
-                    timeout=timeout,
-                )
-                if resp.status_code == 503 and attempt == 0:
-                    self.ensure_running(wait_ready_sec=90.0)
-                    continue
-                if resp.status_code != 200:
-                    detail = ""
-                    try:
-                        detail = resp.json().get("detail", "")
-                    except Exception:
-                        detail = resp.text
-                    raise RuntimeError(detail or f"STT 데몬 오류 (HTTP {resp.status_code})")
-                return resp.json()
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == 0:
-                    app_logger.warning("STT 데몬 연결 끊김 감지 — 자동 재기동 후 재시도합니다.")
-                    self.ensure_running(wait_ready_sec=90.0)
-                    continue
-                raise
-        raise RuntimeError("STT 데몬 추론 요청에 실패했습니다.")
+        vllm = _get_vllm_client()
+        if not vllm.is_available(cache_ttl_sec=2.0):
+            raise _vllm_offline_error(vllm.base_url)
+        return vllm.transcribe_one(waveform_np, language=language, word_timestamps=bool(return_alignment))
 
     def transcribe_batch(
         self,
@@ -240,78 +150,20 @@ class SttDaemonClient:
         return_alignment: bool = True,
         timeout: float = 180.0,
     ) -> dict[str, Any]:
-        _vllm = _get_vllm_client_if_ready()
-        if _vllm is not None:
-            _vllm_items = _vllm.transcribe_batch(waveforms, language=language, word_timestamps=True)  # [VLLM_DICT_RETURN_FIX]
-            return {
-                'status': 'ok',
-                'ok': True,
-                'backend': 'vllm',
-                'model': getattr(_vllm, 'served_model_name', 'cohere'),
-                'results': _vllm_items,
-                'items': _vllm_items,
-                'texts': [x.get('text', '') if isinstance(x, dict) else str(x) for x in _vllm_items],
-            }
-        if not waveforms:
-            return {"items": [], "audio_sec": 0.0, "elapsed_sec": 0.0}
-
-        params = {
-            "profile": "subtitle",
-            "language": language,
-            "transcript_mode": transcript_mode,
-            "format": "pcm16",
-            "return_alignment": "true" if return_alignment else "false",
+        vllm = _get_vllm_client()
+        if not vllm.is_available(cache_ttl_sec=2.0):
+            raise _vllm_offline_error(vllm.base_url)
+        vllm_items = vllm.transcribe_batch(
+            waveforms,
+            language=language,
+            word_timestamps=bool(return_alignment),
+        )
+        return {
+            "status": "ok",
+            "ok": True,
+            "backend": "vllm",
+            "model": vllm.served_model_name,
+            "results": vllm_items,
+            "items": vllm_items,
+            "texts": [x.get("text", "") if isinstance(x, dict) else str(x) for x in vllm_items],
         }
-        files = [
-            ("files", (f"chunk_{i}.pcm", _waveform_to_pcm16_bytes(w), "application/octet-stream"))
-            for i, w in enumerate(waveforms)
-        ]
-
-        for attempt in range(2):
-            try:
-                resp = self.session.post(
-                    f"{self.base_url}/v1/transcribe-batch",
-                    params=params,
-                    files=files,
-                    timeout=timeout,
-                )
-                if resp.status_code == 503 and attempt == 0:
-                    self.ensure_running(wait_ready_sec=90.0)
-                    continue
-                if resp.status_code != 200:
-                    detail = ""
-                    try:
-                        detail = resp.json().get("detail", "")
-                    except Exception:
-                        detail = resp.text
-                    raise RuntimeError(detail or f"STT 데몬 배치 오류 (HTTP {resp.status_code})")
-                return resp.json()
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == 0:
-                    app_logger.warning("STT 데몬 연결 끊김 감지 — 자동 재기동 후 배치 재시도합니다.")
-                    self.ensure_running(wait_ready_sec=90.0)
-                    continue
-                raise
-        raise RuntimeError("STT 데몬 배치 추론 요청에 실패했습니다.")
-
-
-# [VLLM_ENSURE_RUNNING_BYPASS]
-def _vllm_health_if_ready(timeout: float = 1.5):
-    import os as _os
-    import urllib.request as _ur
-    url = (_os.environ.get("VLLM_STT_URL") or "http://127.0.0.1:8000").rstrip("/") + "/health"
-    try:
-        with _ur.urlopen(url, timeout=timeout) as _resp:
-            if _resp.status == 200:
-                return {
-                    "status": "ok",
-                    "ready": True,
-                    "backend": "vllm",
-                    "device": "cuda",
-                    "batchSize": int(_os.environ.get("VLLM_CONCURRENCY") or 16),
-                    "activeModel": _os.environ.get("VLLM_SERVED_MODEL") or "cohere",
-                    "model": _os.environ.get("VLLM_SERVED_MODEL") or "cohere",
-                }
-    except Exception:
-        return None
-    return None

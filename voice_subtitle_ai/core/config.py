@@ -4,7 +4,24 @@ import re
 from pathlib import Path
 from typing import Any
 
-from stt_daemon.schemas import DEFAULT_MODEL_ID, MODEL_CATALOG
+DEFAULT_MODEL_ID = "CohereLabs/cohere-transcribe-2.0-vllm"
+
+MODEL_CATALOG = {
+    "CohereLabs/cohere-transcribe-2.0-vllm": {
+        "repoId": "CohereLabs/cohere-transcribe-2.0-vllm",
+        "quantization": None,
+        "label": "Cohere Transcribe 2 (vLLM 2B · 고속)",
+        "shortName": "Cohere Transcribe 2 (vLLM 2B)",
+        "cudaBatchSize": 16,
+    },
+    "CohereLabs/cohere-transcribe-2.0-nano-vllm": {
+        "repoId": "CohereLabs/cohere-transcribe-2.0-nano-vllm",
+        "quantization": None,
+        "label": "Cohere Transcribe 2 Nano (vLLM 450M · 초고속)",
+        "shortName": "Cohere Transcribe 2 Nano (vLLM)",
+        "cudaBatchSize": 32,
+    },
+}
 
 BASE_DIR = Path(r"D:\VoiceSubtitleAI")
 DATA_DIR = BASE_DIR / "data"
@@ -19,7 +36,7 @@ DEFAULT_PROMPT_PATH = BASE_DIR / "prompt.txt"
 DEFAULT_TITLE_PROMPT_PATH = BASE_DIR / "title_prompt.txt"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
-DEFAULT_STT_DAEMON_URL = "http://127.0.0.1:7866"
+DEFAULT_STT_DAEMON_URL = "http://127.0.0.1:8000"
 
 SUPPORTED_EXTENSIONS = {
     ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma",

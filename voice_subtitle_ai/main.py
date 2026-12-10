@@ -25,8 +25,8 @@ from pydantic import BaseModel, Field
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from stt_daemon.schemas import MODEL_CATALOG
 from voice_subtitle_ai.core.config import (
+    MODEL_CATALOG,
     BASE_DIR,
     DATA_DIR,
     DB_PATH,
