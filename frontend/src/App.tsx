@@ -177,8 +177,8 @@ export function App() {
             <Cpu size={13} />
             <span>
               {daemonHealth.ready
-                ? `공유 데몬 준비 (${Math.round(daemonHealth.vramAllocatedMb || 0)}MB)`
-                : daemonHealth.loadingMessage || '공유 데몬 연결 대기'}
+                ? `vLLM 준비 (${daemonHealth.activeModel || 'cohere'})`
+                : daemonHealth.loadingMessage || 'vLLM 서버 오프라인'}
             </span>
           </span>
         </div>
