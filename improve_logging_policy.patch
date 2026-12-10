@@ -1,0 +1,143 @@
+diff --git a/voice_subtitle_ai/core/logger.py b/voice_subtitle_ai/core/logger.py
+index a1238dc..a09105b 100644
+--- a/voice_subtitle_ai/core/logger.py
++++ b/voice_subtitle_ai/core/logger.py
+@@ -1,9 +1,12 @@
+ import logging
+ import sys
++from logging.handlers import RotatingFileHandler
+ from pathlib import Path
+ 
+-BASE_DIR = Path(r"D:\VoiceSubtitleAI")
++BASE_DIR = Path(__file__).resolve().parent.parent.parent
+ LOG_PATH = BASE_DIR / "voice_subtitle_ai.log"
++LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB per file
++LOG_BACKUP_COUNT = 5
+ 
+ 
+ class LogStream:
+@@ -44,13 +47,25 @@ def setup_logging(name: str = "VoiceSubtitleAI") -> logging.Logger:
+     logger_obj.propagate = False
+ 
+     formatter = logging.Formatter(
+-        fmt="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
++        fmt="%(asctime)s.%(msecs)03d [%(levelname)s] [%(name)s] %(message)s",
+         datefmt="%Y-%m-%d %H:%M:%S",
+     )
+-    fh = logging.FileHandler(LOG_PATH, encoding="utf-8")
++    fh = RotatingFileHandler(
++        LOG_PATH,
++        maxBytes=LOG_MAX_BYTES,
++        backupCount=LOG_BACKUP_COUNT,
++        encoding="utf-8",
++    )
+     fh.setFormatter(formatter)
+     logger_obj.addHandler(fh)
+ 
++    # voice_subtitle_ai.* 하위 모듈 로거(vllm_client, smart_postprocess 등)도 동일 로그 파일에 기록
++    pkg_logger = logging.getLogger("voice_subtitle_ai")
++    pkg_logger.setLevel(logging.INFO)
++    pkg_logger.propagate = False
++    if not pkg_logger.handlers:
++        pkg_logger.addHandler(fh)
++
+     if sys.stdout is not None:
+         try:
+             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+@@ -59,6 +74,8 @@ def setup_logging(name: str = "VoiceSubtitleAI") -> logging.Logger:
+         sh = logging.StreamHandler(sys.stdout)
+         sh.setFormatter(formatter)
+         logger_obj.addHandler(sh)
++        if len(pkg_logger.handlers) < 2:
++            pkg_logger.addHandler(sh)
+     else:
+         sys.stdout = LogStream(logger_obj, logging.INFO)
+ 
+diff --git a/voice_subtitle_ai/workers/batch_queue.py b/voice_subtitle_ai/workers/batch_queue.py
+index 482d92f..7856193 100644
+--- a/voice_subtitle_ai/workers/batch_queue.py
++++ b/voice_subtitle_ai/workers/batch_queue.py
+@@ -226,7 +226,15 @@ class BatchQueueManager:
+             )
+             _update("running", "트랙 분석 중...", recording_id=rec_id)
+ 
++        _t_job0 = time.perf_counter()
++        app_logger.info(
++            f"[JOB #{job_id}] START file={src_path.name} duration={duration_sec:.1f}s tracks={len(tracks)} "
++            f"simpleReplace={bool(cfg.get('simpleReplaceEnabled', True))} "
++            f"ollamaPP={bool(cfg.get('postProcessEnabled', False))} "
++            f"autoTitle={bool(cfg.get('autoTitleEnabled', False))}"
++        )
+         with tempfile.TemporaryDirectory(prefix=f"vsub_job_{job_id}_") as tmp_dir:
++            _t_ffmpeg0 = time.perf_counter()
+             tmp_path = Path(tmp_dir)
+             extracted_wavs: list[tuple[int, str, Path]] = []
+ 
+@@ -244,12 +252,18 @@ class BatchQueueManager:
+                 )
+                 extracted_wavs.append((t_idx, sp_label, wav_out))
+ 
++            _dt_ffmpeg = time.perf_counter() - _t_ffmpeg0
++            app_logger.info(f"[JOB #{job_id}] FFMPEG_WAV done in {_dt_ffmpeg:.2f}s (tracks={len(extracted_wavs)})")
++            _t_prev0 = time.perf_counter()
+             # 미리듣기 경량 MP3 생성 (멀티트랙 또는 keep_preview 정책 대응)
+             preview_dest = AUDIO_CACHE_DIR / f"{rec_id}.mp3"
+             has_preview = build_preview_mp3([w for _, _, w in extracted_wavs], preview_dest, cancel_event=cancel_evt)
+             if has_preview:
+                 self.repo.update_recording(rec_id, preview_path=str(preview_dest), audio_status="available")
+ 
++            _dt_prev = time.perf_counter() - _t_prev0
++            app_logger.info(f"[JOB #{job_id}] PREVIEW_MP3 done in {_dt_prev:.2f}s (ok={has_preview})")
++            _t_vad0 = time.perf_counter()
+             _update("running", "CPU Silero VAD 음성 구간 분할 중...")
+             vad = self._get_vad()
+             all_vad_tasks: list[tuple[int, str, VadChunk]] = []
+@@ -267,6 +281,8 @@ class BatchQueueManager:
+                     all_vad_tasks.append((t_idx, sp_label, c))
+ 
+             total_chunks = len(all_vad_tasks)
++            _dt_vad = time.perf_counter() - _t_vad0
++            app_logger.info(f"[JOB #{job_id}] SILERO_VAD done in {_dt_vad:.2f}s (chunks={total_chunks}, duration={duration_sec:.1f}s)")
+             _update("running", f"공유 STT 데몬 연결 중... (총 {total_chunks}개 발화 구간)", total_chunks=total_chunks, completed_chunks=0)
+ 
+             self.stt_client.set_base_url(cfg.get("sttDaemonUrl"))
+@@ -274,6 +290,9 @@ class BatchQueueManager:
+             active_model = str(health.get("modelId") or cfg.get("selectedModel") or DEFAULT_MODEL_ID)
+             batch_size = max(1, int(health.get("batchSize") or 8))
+             self.repo.update_recording(rec_id, model_id=active_model)
++            _stt_backend = str(health.get("backend") or "daemon")
++            app_logger.info(f"[JOB #{job_id}] STT_START backend={_stt_backend} model={active_model} batch_size={batch_size} chunks={total_chunks}")
++            _t_stt0 = time.perf_counter()
+ 
+             glossary_path = str(cfg.get("glossaryPath") or "")
+             simple_enabled = bool(cfg.get("simpleReplaceEnabled", True))
+@@ -352,7 +371,14 @@ class BatchQueueManager:
+                     f"음성 인식 중... ({done_count}/{total_chunks})",
+                     completed_chunks=done_count,
+                 )
+-
++                if done_count == total_chunks or (batch_start // batch_size) % 3 == 0:
++                    _el = max(1e-3, time.perf_counter() - _t_stt0)
++                    app_logger.info(f"[JOB #{job_id}] STT_PROGRESS {done_count}/{total_chunks} ({_el:.1f}s elapsed)")
++
++            _dt_stt = max(1e-3, time.perf_counter() - _t_stt0)
++            _stt_xrt = (duration_sec / _dt_stt) if duration_sec > 0 else 0.0
++            app_logger.info(f"[JOB #{job_id}] STT_DONE in {_dt_stt:.2f}s (speed={_stt_xrt:.1f}x RT, segments={len(collected_segments)})")
++            _t_post0 = time.perf_counter()
+             # 멀티트랙인 경우 시간순으로 seq_index 재정렬
+             collected_segments.sort(key=lambda s: (s["start_sec"], s["end_sec"], s["track_index"]))
+             for idx, seg in enumerate(collected_segments, start=1):
+@@ -443,6 +469,13 @@ class BatchQueueManager:
+                     self.repo.update_recording(rec_id, title=final_title)
+ 
+             self.repo.save_recording_to_output(rec_id, keep_raw=bool(cfg.get("keepRawBackup", True)))
++            _dt_post = time.perf_counter() - _t_post0
++            _dt_total = time.perf_counter() - _t_job0
++            app_logger.info(
++                f"[JOB #{job_id}] JOB_DONE total={_dt_total:.2f}s "
++                f"(FFmpeg={_dt_ffmpeg:.1f}s | Preview={_dt_prev:.1f}s | VAD={_dt_vad:.1f}s | "
++                f"STT={_dt_stt:.1f}s [{_stt_xrt:.1f}x] | Post={_dt_post:.1f}s)"
++            )
+             done_job = _update("completed", f"변환 완료 ({len(collected_segments)}개 자막)", completed_chunks=total_chunks)
+             rec_obj = self.repo.get_recording(rec_id)
+             self.event_bus.publish("recording_created", {"recording": rec_obj, "job": done_job})

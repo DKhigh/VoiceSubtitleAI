@@ -1,9 +1,12 @@
 import logging
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-BASE_DIR = Path(r"D:\VoiceSubtitleAI")
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
 LOG_PATH = BASE_DIR / "voice_subtitle_ai.log"
+LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB per file
+LOG_BACKUP_COUNT = 5
 
 
 class LogStream:
@@ -44,12 +47,24 @@ def setup_logging(name: str = "VoiceSubtitleAI") -> logging.Logger:
     logger_obj.propagate = False
 
     formatter = logging.Formatter(
-        fmt="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+        fmt="%(asctime)s.%(msecs)03d [%(levelname)s] [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    fh = logging.FileHandler(LOG_PATH, encoding="utf-8")
+    fh = RotatingFileHandler(
+        LOG_PATH,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     fh.setFormatter(formatter)
     logger_obj.addHandler(fh)
+
+    # voice_subtitle_ai.* 하위 모듈 로거(vllm_client, smart_postprocess 등)도 동일 로그 파일에 기록
+    pkg_logger = logging.getLogger("voice_subtitle_ai")
+    pkg_logger.setLevel(logging.INFO)
+    pkg_logger.propagate = False
+    if not pkg_logger.handlers:
+        pkg_logger.addHandler(fh)
 
     if sys.stdout is not None:
         try:
@@ -59,6 +74,8 @@ def setup_logging(name: str = "VoiceSubtitleAI") -> logging.Logger:
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(formatter)
         logger_obj.addHandler(sh)
+        if len(pkg_logger.handlers) < 2:
+            pkg_logger.addHandler(sh)
     else:
         sys.stdout = LogStream(logger_obj, logging.INFO)
 
