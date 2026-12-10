@@ -45,6 +45,19 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [diffRefreshKey, setDiffRefreshKey] = useState(0);
   const [bannerMsg, setBannerMsg] = useState('');
+  const [bannerKind, setBannerKind] = useState<'info' | 'error'>('info');
+
+  const showBanner = useCallback((msg: string, kind: 'info' | 'error' = 'info') => {
+    setBannerKind(kind);
+    setBannerMsg(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!bannerMsg) return;
+    const ms = bannerKind === 'error' ? 9000 : 5000;
+    const t = setTimeout(() => setBannerMsg(''), ms);
+    return () => clearTimeout(t);
+  }, [bannerMsg, bannerKind]);
 
   const [learnCandidate, setLearnCandidate] = useState<LearnCandidate | null>(null);
   const [savedLearnInfo, setSavedLearnInfo] = useState<{ wrong: string; right: string; remainingCount: number } | null>(
@@ -132,27 +145,35 @@ export function App() {
   const audioSync = useAudioSync(activeId, activeRec?.segments || [], handleSelectRecording);
 
   const handleSaveSegment = async (segId: number, newText: string) => {
-    const res = await api.updateSegment(segId, newText);
-    if (activeRec) {
-      setActiveRec({
-        ...activeRec,
-        segments: activeRec.segments.map((s) => (s.id === segId ? res.segment : s)),
-      });
-      setDiffRefreshKey((k) => k + 1);
-    }
-    if (res.learnCandidate) {
-      setSavedLearnInfo(null);
-      setLearnCandidate({ ...res.learnCandidate, segmentId: segId });
+    try {
+      const res = await api.updateSegment(segId, newText);
+      if (activeRec) {
+        setActiveRec({
+          ...activeRec,
+          segments: activeRec.segments.map((s) => (s.id === segId ? res.segment : s)),
+        });
+        setDiffRefreshKey((k) => k + 1);
+      }
+      if (res.learnCandidate) {
+        setSavedLearnInfo(null);
+        setLearnCandidate({ ...res.learnCandidate, segmentId: segId });
+      }
+    } catch (err: any) {
+      showBanner(`자막 저장 실패: ${err?.message || '알 수 없는 오류'}`, 'error');
     }
   };
 
   const handleDeleteSegment = async (segId: number) => {
-    await api.deleteSegment(segId);
-    if (activeRec) {
-      setActiveRec({
-        ...activeRec,
-        segments: activeRec.segments.filter((s) => s.id !== segId),
-      });
+    try {
+      await api.deleteSegment(segId);
+      if (activeRec) {
+        setActiveRec({
+          ...activeRec,
+          segments: activeRec.segments.filter((s) => s.id !== segId),
+        });
+      }
+    } catch (err: any) {
+      showBanner(`줄 삭제 실패: ${err?.message || '알 수 없는 오류'}`, 'error');
     }
   };
 
@@ -184,7 +205,23 @@ export function App() {
         </div>
 
         <div className="top-right">
-          {bannerMsg && <span style={{ fontSize: 13, color: '#93c5fd' }}>{bannerMsg}</span>}
+          {bannerMsg && (
+            <span
+              onClick={() => setBannerMsg('')}
+              title="클릭해 닫기"
+              style={{
+                fontSize: 13,
+                color: bannerKind === 'error' ? '#fca5a5' : '#93c5fd',
+                cursor: 'pointer',
+                maxWidth: 420,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {bannerMsg}
+            </span>
+          )}
           <button type="button" className={activeJobsCount > 0 ? 'primary' : ''} onClick={() => setQueueOpen(true)}>
             <ListVideo size={15} />
             변환 대기열 {activeJobsCount > 0 ? `(${activeJobsCount}건 진행 중)` : ''}
@@ -204,9 +241,14 @@ export function App() {
           activeId={activeId}
           onSelect={handleSelectRecording}
           onRename={async (id, newTitle) => {
-            const updated = await api.renameRecording(id, newTitle);
-            await loadRecordings();
-            if (activeId === id) setActiveRec(updated);
+            try {
+              const updated = await api.renameRecording(id, newTitle);
+              await loadRecordings();
+              if (activeId === id) setActiveRec(updated);
+              showBanner('제목을 변경했어요');
+            } catch (err: any) {
+              showBanner(`제목 변경 실패: ${err?.message || '알 수 없는 오류'}`, 'error');
+            }
           }}
           onDelete={async (id) => {
             try {
@@ -218,9 +260,9 @@ export function App() {
                 if (nextId) loadDetail(nextId);
                 else setActiveRec(null);
               }
-              setBannerMsg('자막을 삭제했어요');
+              showBanner('자막을 삭제했어요');
             } catch (err: any) {
-              setBannerMsg(`삭제 실패: ${err?.message || '알 수 없는 오류'}`);
+              showBanner(`삭제 실패: ${err?.message || '알 수 없는 오류'}`, 'error');
             }
           }}
           searchQuery={searchQuery}
@@ -308,11 +350,13 @@ export function App() {
                         const res = await api.mergeSentences(activeRec.id);
                         setActiveRec(res.recording);
                         setDiffRefreshKey((k) => k + 1);
-                        setBannerMsg(
+                        showBanner(
                           res.mergedCount > 0
                             ? `문장 정리 완료: ${res.beforeCount}줄 → ${res.afterCount}줄 (${res.mergedCount}개 구간 병합)`
                             : '이미 문장 단위로 정리되어 있어요'
                         );
+                      } catch (e: any) {
+                        showBanner(`문장 정리 실패: ${e?.message || '알 수 없는 오류'}`, 'error');
                       } finally {
                         setBusy(false);
                       }
@@ -323,32 +367,42 @@ export function App() {
                         const res = await api.runSimpleReplace(activeRec.id);
                         setActiveRec(res.recording);
                         setDiffRefreshKey((k) => k + 1);
-                        setBannerMsg(`단순 치환으로 ${res.changedCount}줄을 고쳤어요`);
+                        showBanner(`단순 치환으로 ${res.changedCount}줄을 고쳤어요`);
+                      } catch (e: any) {
+                        showBanner(`단순 치환 실패: ${e?.message || '알 수 없는 오류'}`, 'error');
                       } finally {
                         setBusy(false);
                       }
                     }}
                     onOllamaPostprocess={async () => {
                       setBusy(true);
-                      setBannerMsg('로컬 Ollama로 자막을 교정하고 있어요...');
+                      showBanner('로컬 Ollama로 자막을 교정하고 있어요...');
                       try {
                         const res = await api.runOllamaPostprocess(activeRec.id);
                         setActiveRec(res.recording);
                         setDiffRefreshKey((k) => k + 1);
-                        setBannerMsg(res.message);
+                        showBanner(res.message);
                       } catch (e: any) {
-                        setBannerMsg(e.message || 'Ollama 후처리 실패');
+                        showBanner(e?.message || 'Ollama 후처리 실패', 'error');
                       } finally {
                         setBusy(false);
                       }
                     }}
                     onSaveToOutput={async () => {
-                      const res = await api.saveToOutput(activeRec.id);
-                      setBannerMsg(`output 폴더에 저장했어요 (${res.stem}.srt / .txt)`);
+                      try {
+                        const res = await api.saveToOutput(activeRec.id);
+                        showBanner(`output 폴더에 저장했어요 (${res.stem}.srt / .txt)`);
+                      } catch (e: any) {
+                        showBanner(`output 저장 실패: ${e?.message || '알 수 없는 오류'}`, 'error');
+                      }
                     }}
                     onRegisterGolden={async () => {
-                      const res = await api.registerGoldenSet(activeRec.id);
-                      setBannerMsg(`'${res.name}' (${res.count}줄)을 자동 평가 골든셋으로 등록했어요`);
+                      try {
+                        const res = await api.registerGoldenSet(activeRec.id);
+                        showBanner(`'${res.name}' (${res.count}줄)을 자동 평가 골든셋으로 등록했어요`);
+                      } catch (e: any) {
+                        showBanner(`골든셋 등록 실패: ${e?.message || '알 수 없는 오류'}`, 'error');
+                      }
                     }}
                     isBusy={busy}
                   />
@@ -429,21 +483,29 @@ export function App() {
         candidate={learnCandidate}
         savedInfo={savedLearnInfo}
         onRegister={async (wrong, right, kind) => {
-          const res = await api.learnGlossary(wrong, right, kind, activeRec?.id);
-          setLearnCandidate(null);
-          if (res.added) {
-            setSavedLearnInfo({ wrong, right, remainingCount: res.remainingCount });
-          } else {
-            setBannerMsg(res.message);
+          try {
+            const res = await api.learnGlossary(wrong, right, kind, activeRec?.id);
+            setLearnCandidate(null);
+            if (res.added) {
+              setSavedLearnInfo({ wrong, right, remainingCount: res.remainingCount });
+            } else {
+              showBanner(res.message);
+            }
+          } catch (e: any) {
+            showBanner(`사전 등록 실패: ${e?.message || '알 수 없는 오류'}`, 'error');
           }
         }}
         onApplyBulk={async (wrong, right) => {
           if (!activeRec) return;
-          const res = await api.applyWordBulk(activeRec.id, wrong, right);
-          setActiveRec(res.recording);
-          setDiffRefreshKey((k) => k + 1);
-          setSavedLearnInfo(null);
-          setBannerMsg(`나머지 ${res.changedCount}줄에도 일괄 적용했어요`);
+          try {
+            const res = await api.applyWordBulk(activeRec.id, wrong, right);
+            setActiveRec(res.recording);
+            setDiffRefreshKey((k) => k + 1);
+            setSavedLearnInfo(null);
+            showBanner(`나머지 ${res.changedCount}줄에도 일괄 적용했어요`);
+          } catch (e: any) {
+            showBanner(`일괄 적용 실패: ${e?.message || '알 수 없는 오류'}`, 'error');
+          }
         }}
         onClose={() => {
           setLearnCandidate(null);

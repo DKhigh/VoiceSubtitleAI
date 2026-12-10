@@ -1159,7 +1159,6 @@ class VoicePttApp:
         self.serverProc = None
         self.startedServerOurselves = False
         self.isSharedDaemon = False
-        self.sharedDaemonScript = baseDir.parent / "stt_daemon" / "main.py"
         self.shutdownLock = threading.Lock()
         self.isShuttingDown = False
 

@@ -120,6 +120,10 @@ export interface LearnCandidate {
 export interface DaemonHealth {
   ready: boolean;
   status: string;
+  backend?: string;
+  device?: string;
+  batchSize?: number;
+  activeModel?: string;
   modelId?: string;
   vramAllocatedMb?: number;
   pttPending?: number;

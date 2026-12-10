@@ -136,17 +136,20 @@ export const SubtitleEditor: React.FC<Props> = ({
                 </div>
 
                 {isEditing ? (
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                    <input
-                      type="text"
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+                    <textarea
+                      rows={Math.min(5, Math.max(2, Math.ceil(draftText.length / 48)))}
                       value={draftText}
                       autoFocus
                       onChange={(e) => setDraftText(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitEdit(seg);
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          commitEdit(seg);
+                        }
                         if (e.key === 'Escape') setEditingId(null);
                       }}
-                      style={{ flex: 1 }}
+                      style={{ flex: 1, resize: 'vertical', lineHeight: 1.5 }}
                     />
                     <button type="button" className="primary" onClick={() => commitEdit(seg)} style={{ padding: '6px 8px' }}>
                       <Check size={14} />
