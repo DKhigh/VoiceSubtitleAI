@@ -1,0 +1,58 @@
+# === Python / Virtual Env ===
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# === Node / Frontend build ===
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# === Personal Data, Outputs, Uploads, DB, Logs (NEVER commit to Public GitHub) ===
+output/
+data/
+uploads/
+tmp/
+temp/
+logs/
+.patch_backups/
+*.log
+log.txt
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# === Media & Generated Subtitles ===
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.mkv
+*.flac
+*.ogg
+*.webm
+*.aac
+*.srt
+*.vtt
+
+# === Secrets & Environment ===
+.env
+.env.*
+*.pem
+*.key
+*secret*
+*credentials*
+settings.local.json
+
+# === Temporary Patch / Export Scripts ===
+*repomix*.xml
+apply_*.py
+fix_*.py
+consolidate_*.py
+setup_git_*.py

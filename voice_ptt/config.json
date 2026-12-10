@@ -1,0 +1,25 @@
+{
+  "server_host": "127.0.0.1",
+  "server_port": 7866,
+  "model_id": "CohereLabs/cohere-transcribe-2.0@4bit",
+  "language": "ko",
+  "transcript_mode": "clean",
+  "ptt_hotkey": {
+    "kind": "keyboard",
+    "vkCode": 25,
+    "scanCode": 29,
+    "isExtended": true,
+    "modifiers": [],
+    "mouseButton": null,
+    "label": "한자"
+  },
+  "audio_device_index": null,
+  "audio_device_name": "",
+  "min_hold_sec": 0.1,
+  "key_release_delay_ms": 40,
+  "char_delay_ms": 1.5,
+  "auto_enter": false,
+  "clipboard_fallback": false,
+  "notify_beep": true,
+  "notify_badge": true
+}
