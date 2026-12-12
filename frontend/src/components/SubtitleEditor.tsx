@@ -66,6 +66,9 @@ export const SubtitleEditor: React.FC<Props> = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', paddingRight: 4 }}>
+            총 {recording.segments.length}줄
+          </span>
           <button type="button" onClick={onMergeSentences} disabled={isBusy} title="중간에 끊긴 줄을 문장 단위로 합칩니다 (타임라인 유지)">
             <AlignLeft size={14} /> 문장 정리
           </button>

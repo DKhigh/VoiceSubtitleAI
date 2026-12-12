@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FolderPlus, PlayCircle, RotateCw, Trash2, Upload, X, XCircle } from 'lucide-react';
 import { api } from '../api';
 import { AppSettings, JobItem } from '../types';
@@ -27,14 +27,39 @@ export const BatchQueueDrawer: React.FC<Props> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const SUPPORTED_EXTS = new Set([
+    '.mp3', '.wav', '.m4a', '.flac', '.ogg', '.opus', '.aac', '.wma',
+    '.mp4', '.mkv', '.webm', '.mov', '.avi', '.ts',
+  ]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const handleFilesUpload = async (files: FileList | File[]) => {
     if (!files || files.length === 0) return;
+    const arr = Array.from(files);
+    const valid = arr.filter((f) => {
+      const dot = f.name.lastIndexOf('.');
+      const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : '';
+      return SUPPORTED_EXTS.has(ext) || f.type.startsWith('audio/') || f.type.startsWith('video/');
+    });
+    const skippedCount = arr.length - valid.length;
+    if (valid.length === 0) {
+      setErrorMsg('지원하는 오디오·영상 파일(.mp3, .wav, .m4a, .mp4, .mkv 등)만 추가할 수 있어요.');
+      return;
+    }
     setBusy(true);
-    setErrorMsg('');
+    setErrorMsg(skippedCount > 0 ? `지원하지 않는 파일 ${skippedCount}개는 제외하고 등록합니다.` : '');
     try {
-      await api.enqueueFiles(files, outputName);
+      await api.enqueueFiles(valid, outputName);
       setOutputName('');
       onJobsChanged();
     } catch (e: any) {
@@ -68,23 +93,49 @@ export const BatchQueueDrawer: React.FC<Props> = ({
     if (!settings || !watchFolderInput.trim()) return;
     const clean = watchFolderInput.trim().replace(/^"|"$/g, '');
     if (settings.watchFolders.includes(clean)) return;
-    const updated = await api.saveSettings({ watchFolders: [...settings.watchFolders, clean] });
-    onSettingsChanged(updated);
-    setWatchFolderInput('');
+    try {
+      const updated = await api.saveSettings({ watchFolders: [...settings.watchFolders, clean] });
+      onSettingsChanged(updated);
+      setWatchFolderInput('');
+    } catch (e: any) {
+      setErrorMsg(e?.message || '감시 폴더 추가 실패');
+    }
   };
 
   const removeWatchFolder = async (folder: string) => {
     if (!settings) return;
-    const updated = await api.saveSettings({
-      watchFolders: settings.watchFolders.filter((f) => f !== folder),
-    });
-    onSettingsChanged(updated);
+    try {
+      const updated = await api.saveSettings({
+        watchFolders: settings.watchFolders.filter((f) => f !== folder),
+      });
+      onSettingsChanged(updated);
+    } catch (e: any) {
+      setErrorMsg(e?.message || '감시 폴더 제거 실패');
+    }
   };
 
   const toggleWatchEnabled = async (enabled: boolean) => {
     if (!settings) return;
-    const updated = await api.saveSettings({ watchEnabled: enabled });
-    onSettingsChanged(updated);
+    try {
+      const updated = await api.saveSettings({ watchEnabled: enabled });
+      onSettingsChanged(updated);
+    } catch (e: any) {
+      setErrorMsg(e?.message || '자동 감시 설정 변경 실패');
+    }
+  };
+
+  const finishedJobs = jobs.filter((j) => j.status !== 'queued' && j.status !== 'running');
+  const clearFinishedJobs = async () => {
+    if (finishedJobs.length === 0) return;
+    setBusy(true);
+    try {
+      await Promise.all(finishedJobs.map((j) => api.deleteJob(j.id)));
+      onJobsChanged();
+    } catch (e: any) {
+      setErrorMsg(e?.message || '작업 기록 정리 실패');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -229,7 +280,14 @@ export const BatchQueueDrawer: React.FC<Props> = ({
           )}
 
           <div>
-            <strong style={{ display: 'block', marginBottom: 8 }}>작업 대기열 ({jobs.length}건)</strong>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <strong>작업 대기열 ({jobs.length}건)</strong>
+              {finishedJobs.length > 0 && (
+                <button type="button" onClick={clearFinishedJobs} disabled={busy} style={{ padding: '4px 10px', fontSize: 12 }}>
+                  완료·실패 기록 정리 ({finishedJobs.length})
+                </button>
+              )}
+            </div>
             {jobs.length === 0 ? (
               <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-muted)' }}>대기 중인 작업이 없어요</div>
             ) : (

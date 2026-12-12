@@ -1,5 +1,6 @@
 import logging
 import sys
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -7,6 +8,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 LOG_PATH = BASE_DIR / "voice_subtitle_ai.log"
 LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB per file
 LOG_BACKUP_COUNT = 5
+
+
+class _LocalTimeFormatter(logging.Formatter):
+    """환경 변수와 무관하게 항상 현재 로컬 시스템 시각으로 로그 타임스탬프를 기록한다."""
+
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created).astimezone()
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 class LogStream:
@@ -46,7 +57,7 @@ def setup_logging(name: str = "VoiceSubtitleAI") -> logging.Logger:
     logger_obj.setLevel(logging.INFO)
     logger_obj.propagate = False
 
-    formatter = logging.Formatter(
+    formatter = _LocalTimeFormatter(
         fmt="%(asctime)s.%(msecs)03d [%(levelname)s] [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

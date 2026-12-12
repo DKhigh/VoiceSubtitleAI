@@ -235,6 +235,7 @@ if (-not $reusedContainer) {
         -v "${HfCache}:/root/.cache/huggingface" `
         -v "${VllmCache}:/root/.cache/vllm" `
         -v "${TritonCache}:/root/.triton" `
+        -e "TZ=Asia/Seoul" `
         -e "HF_HUB_OFFLINE=$hfOfflineVal" `
         -e VLLM_USE_V2_MODEL_RUNNER=1 `
         -e VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3 `
