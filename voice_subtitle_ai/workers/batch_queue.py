@@ -545,7 +545,7 @@ class BatchQueueManager:
                 if not ai_title:
                     try:
                         from ..postprocess.smart_postprocess import probe_media_title, suggest_output_title
-                        full_text_for_title = "\n".join(str(s["edited_text"]) for s in collected_segments)
+                        full_text_for_title = "\n".join(str(s["edited_text"]) for s in collected_segments if not s.get("is_hallucination"))
                         media_title = probe_media_title(src_path)
                         ai_title = suggest_output_title(src_path.name, full_text_for_title, media_title=media_title)
                     except Exception:

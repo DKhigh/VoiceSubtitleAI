@@ -182,6 +182,26 @@ def probe_media_title(media_path: str | Path | None) -> str:
     return ""
 
 
+_REPEAT_CHAR_RE = re.compile(r"(.)\1{2,}")
+_REPEAT_PAIR_RE = re.compile(r"(.{2})\1{1,}")
+
+
+def _is_repetitive_noise_token(token: str) -> bool:
+    """'오오오오오오', '하하하하', '네네네네' 같은 반복 감탄사·환각 토큰을 판별한다."""
+    t = (token or "").strip()
+    if not t:
+        return True
+    if len(t) >= 2 and len(set(t)) == 1:
+        return True
+    if _REPEAT_CHAR_RE.search(t):
+        return True
+    if len(t) >= 4 and len(set(t)) <= 2:
+        return True
+    if len(t) >= 4 and _REPEAT_PAIR_RE.fullmatch(t):
+        return True
+    return False
+
+
 def unify_proper_nouns(
     text: str,
     source_title: str = "",
@@ -199,12 +219,14 @@ def unify_proper_nouns(
     title_seeds: list[str] = []
     for tok in re.findall(r"[가-힣]{2,10}", clean_title):
         stem, _ = strip_particle(tok)
-        if len(stem) >= 3 and stem not in COMMON_STOPWORDS and not PREDICATE_ENDING_RE.search(stem):
+        if len(stem) >= 3 and stem not in COMMON_STOPWORDS and not PREDICATE_ENDING_RE.search(stem) and not _is_repetitive_noise_token(stem):
             title_seeds.append(stem)
 
     # 2) 본문 명사 어간 빈도 집계
     stem_counts: Counter[str] = Counter()
-    for tok in re.findall(r"[가-힣]{3,10}", body_text):
+    for tok in re.findall(r"[가-힣]+", body_text):
+        if len(tok) < 3 or len(tok) > 10:
+            continue
         stem, _ = strip_particle(tok)
         if len(stem) >= 3 and stem not in COMMON_STOPWORDS and not PREDICATE_ENDING_RE.search(stem):
             stem_counts[stem] += 1
@@ -393,25 +415,30 @@ def suggest_output_title(
         "뭔가", "뭐가", "뭐지", "뭐냐면", "아니", "아닌", "아니라", "말고", "말이", "말을", "말씀",
         "있는데", "없는데", "할", "때문", "때문에", "위해", "대한", "통해", "대해", "관련",
         "일단", "원래", "그래", "그걸", "이걸", "저걸", "그건", "이건", "저건", "거기서", "여기서",
+        "오케", "오케이", "아하", "우와", "와우", "아이", "아이고", "에이", "어머", "대박",
+        "잠깐", "잠시", "지금", "오늘", "내일", "어제", "그냥", "진짜", "완전", "약간", "조금",
+        "사실", "솔직히", "어쨌든", "그러니까", "그래서", "그런데", "하지만", "그리고", "또는",
+        "맞아", "맞아요", "그래요", "아니요", "안녕", "감사", "고마", "괜찮", "아무", "누군가",
     }
 
     scores: Counter[str] = Counter()
     # 문서 내 자동 탐지된 고유명사 앵커에 높은 가중치 부여
     _, pn_info = unify_proper_nouns(body, source_title="")
     for idx_a, anchor in enumerate(pn_info.get("anchors", [])[:3]):
-        scores[anchor] += 500 - idx_a * 50
+        if not _is_repetitive_noise_token(anchor) and anchor not in title_stopwords:
+            scores[anchor] += 500 - idx_a * 50
 
     for chunk, weight in ((intro_text, 2), (body, 1)):
-        for tok in re.findall(r"[가-힣]{2,8}|[A-Za-z][A-Za-z0-9]{2,12}", chunk):
+        for tok in re.findall(r"[가-힣]+|[A-Za-z][A-Za-z0-9]{2,12}", chunk):
             if re.match(r"^[가-힣]+$", tok):
                 stem, _ = strip_particle(tok)
-                if len(stem) < 2 or stem in title_stopwords or PREDICATE_ENDING_RE.search(stem):
+                if len(stem) < 2 or len(stem) > 8 or stem in title_stopwords or _is_repetitive_noise_token(stem) or PREDICATE_ENDING_RE.search(stem):
                     continue
                 if re.search(r"(있|없|같|많|적|좋|싫|크|작|보|주|받|알|모르|싶|갔|왔)$", stem):
                     continue
                 scores[stem] += weight
             else:
-                if tok.lower() in {"the", "and", "for", "you", "this", "that", "with"}:
+                if tok.lower() in {"the", "and", "for", "you", "this", "that", "with", "okay", "yeah"} or _is_repetitive_noise_token(tok):
                     continue
                 scores[tok] += weight
 
