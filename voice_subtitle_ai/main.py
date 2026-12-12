@@ -17,7 +17,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("PYTHONUTF8", "1")
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -203,6 +203,61 @@ class VoiceSubtitleService:
         self.repo.close()
 
 
+class _TabLifecycleTracker:
+    """열린 웹페이지 탭을 추적해 모든 탭이 닫히면 유예 시간 후 앱을 자동 종료한다."""
+
+    def __init__(self, grace_sec: float = 4.0):
+        self.grace_sec = grace_sec
+        self._lock = threading.Lock()
+        self._active_tabs: set[str] = set()
+        self._has_connected = False
+        self._timer: Optional[threading.Timer] = None
+        self._on_all_closed: Optional[Any] = None
+        self._triggered = False
+
+    def set_on_all_closed(self, callback):
+        with self._lock:
+            self._on_all_closed = callback
+
+    def cancel(self):
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+    def register(self, tab_id: str):
+        with self._lock:
+            self._has_connected = True
+            self._active_tabs.add(tab_id)
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+    def unregister(self, tab_id: str, reason: str = ""):
+        with self._lock:
+            self._active_tabs.discard(tab_id)
+            if not self._has_connected or self._active_tabs or self._triggered or self._on_all_closed is None:
+                return
+            if self._timer is not None:
+                self._timer.cancel()
+            cb = self._on_all_closed
+
+            def _fire():
+                with self._lock:
+                    if self._active_tabs or self._triggered:
+                        return
+                    self._triggered = True
+                app_logger.info(f"모든 웹페이지 탭이 닫혀 VoiceSubtitleAI를 자동 종료합니다. (reason={reason})")
+                try:
+                    cb()
+                except Exception as exc:
+                    app_logger.warning(f"자동 종료 콜백 오류: {exc}")
+
+            self._timer = threading.Timer(self.grace_sec, _fire)
+            self._timer.daemon = True
+            self._timer.start()
+
+
 def create_app(
     db_path: Path = DB_PATH,
     settings_path: Path = SETTINGS_PATH,
@@ -219,6 +274,8 @@ def create_app(
 
     api_app = FastAPI(title="VoiceSubtitleAI v2", lifespan=lifespan)
     api_app.state.service = service
+    tab_tracker = _TabLifecycleTracker(grace_sec=4.0)
+    api_app.state.tab_tracker = tab_tracker
 
     # ---------- Health & Events ----------
     @api_app.get("/api/health")
@@ -234,23 +291,45 @@ def create_app(
         }
 
     @api_app.get("/api/events")
-    async def api_events():
+    async def api_events(request: Request, tab_id: Optional[str] = Query(default=None)):
         loop = asyncio.get_running_loop()
         q = service.event_bus.subscribe(loop)
+        cid = (tab_id or f"sse-{time.time_ns()}").strip()
+        tab_tracker.register(cid)
 
         async def _gen():
             try:
-                yield "data: " + json.dumps({"type": "connected", "data": {}}, ensure_ascii=False) + "\n\n"
+                yield "data: " + json.dumps({"type": "connected", "data": {"tabId": cid}}, ensure_ascii=False) + "\n\n"
+                ticks = 0
                 while True:
+                    if await request.is_disconnected():
+                        break
                     try:
-                        msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                        msg = await asyncio.wait_for(q.get(), timeout=1.5)
                         yield "data: " + json.dumps(msg, ensure_ascii=False) + "\n\n"
+                        ticks = 0
                     except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
+                        ticks += 1
+                        if ticks >= 10:
+                            yield ": keepalive\n\n"
+                            ticks = 0
+            except asyncio.CancelledError:
+                pass
             finally:
                 service.event_bus.unsubscribe(loop, q)
+                tab_tracker.unregister(cid, reason="sse_closed")
 
-        return StreamingResponse(_gen(), media_type="text/event-stream")
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @api_app.post("/api/tab-close")
+    def api_tab_close(tab_id: Optional[str] = Query(default=None)):
+        if tab_id:
+            tab_tracker.unregister(tab_id.strip(), reason="tab_close_beacon")
+        return Response(status_code=204)
 
     # ---------- Batch Queue / Jobs ----------
     @api_app.get("/api/jobs")
@@ -887,9 +966,26 @@ def main():
 
         threading.Thread(target=_auto_open, daemon=True).start()
 
+    if not args.headless:
+        def _auto_exit_on_tab_close():
+            server.should_exit = True
+            if tray_icon is not None:
+                try:
+                    tray_icon.stop()
+                except Exception:
+                    pass
+            # 잔여 백그라운드 스레드/소켓이 uvicorn 종료를 막을 경우 대비한 안전 강제 종료
+            def _force_exit_failsafe():
+                time.sleep(5.0)
+                os._exit(0)
+            threading.Thread(target=_force_exit_failsafe, daemon=True).start()
+
+        fastapi_app.state.tab_tracker.set_on_all_closed(_auto_exit_on_tab_close)
+
     try:
         server.run()
     finally:
+        fastapi_app.state.tab_tracker.cancel()
         if tray_icon is not None:
             try:
                 tray_icon.stop()
